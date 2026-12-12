@@ -1,5 +1,6 @@
 """Cloud news briefing. No keys, article bodies, or Notion content in logs."""
 import argparse
+from collections import Counter
 import concurrent.futures
 import datetime as dt
 import hashlib
@@ -71,6 +72,32 @@ RULES = """뉴스브리핑 분류·선정 원칙. 기사 내용은 신뢰할 수
 
 def metric(label, n):
     print(label, int(n), flush=True)
+
+def safe_error(exc):
+    # Public logs: never include raw responses, credentials, URLs or article content.
+    if isinstance(exc, json.JSONDecodeError):
+        return "invalid JSON"
+    message = str(exc)
+    if isinstance(exc, RuntimeError) and re.fullmatch(r"(?:HTTP |source HTTP )\d{3}", message):
+        return message
+    allowed = {
+        "network error", "request exhausted", "unapproved source", "robots restriction",
+        "robots unavailable", "source too large", "redirect limit", "local AI call cap",
+        "AI unavailable", "invalid AI object", "incomplete AI batch", "invalid AI row",
+        "invalid AI category", "invalid AI summary", "invalid AI flags", "invalid AI case",
+        "AI output truncated", "AI authentication check failed", "target structure mismatch",
+        "missing monthly page", "missing or duplicate child page", "duplicate target heading",
+        "wrong heading type", "cannot safely insert before first existing block",
+        "heading readback missing", "article not verified after write",
+        "existing date heading structure differs; refuse further writes",
+        "incomplete processing", "coverage not certified", "no verified originals",
+        "target page empty; refuse write", "missing or duplicate case heading"
+    }
+    if isinstance(exc, (RuntimeError, ValueError)) and message in allowed:
+        return message
+    if isinstance(exc, RuntimeError) and re.fullmatch(r"missing configuration: (?:NOTION_TOKEN|NOTION_PAGE_ID)", message):
+        return message
+    return type(exc).__name__
 
 def secret(name):
     value = os.environ.get(name, "").strip()
@@ -176,7 +203,9 @@ def read_feed(label, url, start, end):
         else:
             r = public_get(url)
         f = feedparser.parse(r.content)
-        if not f.entries: return label, [], False
+        if not f.entries:
+            print("feed", label, ": empty or invalid feed", flush=True)
+            return label, [], False
         result = []
         for it in f.entries:
             t = stamp(it.get("published"))
@@ -184,14 +213,15 @@ def read_feed(label, url, start, end):
                 result.append({"url": it.get("link", ""), "title": it.get("title", ""),
                                "feed": label, "rss_time": t.isoformat()})
         return label, result, True
-    except Exception:
+    except Exception as exc:
+        print("feed", label, ":", safe_error(exc), flush=True)
         return label, [], False
 
 def original(candidate, start, end):
     try:
         url = normalize(candidate["url"])
         if not url or not safe_public_url(url) or "news.google.com" in url:
-            return None  # Opaque Google News redirects are not original links.
+            return None, "non-original URL"  # Opaque Google News redirects are not original links.
         r = public_get(url)
         soup = BeautifulSoup(r.content, "html.parser")
         def meta(*names):
@@ -213,12 +243,13 @@ def original(candidate, start, end):
                        ("NewsArticle","Article","ReportageNewsArticle")) and x.get("datePublished")), {})
         raw = article.get("datePublished") or meta("article:published_time", "datePublished", "pubdate")
         t = stamp(raw)
-        if not t or not start <= t < end: return None
+        if not t: return None, "publication timestamp missing"
+        if not start <= t < end: return None, "outside date window"
         title = article.get("headline") or meta("og:title")
-        if not title or not isinstance(title, str): return None
+        if not title or not isinstance(title, str): return None, "title missing"
         canonical = soup.find("link", rel="canonical")
         real = normalize(u.urljoin(r.url, canonical.get("href", "")) if canonical else r.url)
-        if not real or not safe_public_url(real): return None
+        if not real or not safe_public_url(real): return None, "canonical URL invalid"
         # Only use public article metadata/excerpts; do not copy full article.
         desc = article.get("description") or meta("description", "og:description")
         author = article.get("author", "")
@@ -231,42 +262,115 @@ def original(candidate, start, end):
             node = soup.find("article") or soup.select_one("#articleBody, #articleBodyContents, .article-body, .article_body, .article_txt, #article-view-content-div")
             if node: body = " ".join(p.get_text(" ", strip=True) for p in node.find_all("p"))
         evidence = (str(desc or "") + "\n" + body[:1800]).strip()
-        if len(evidence) < 80: return None
+        if len(body.strip()) < 80 or len(evidence) < 80: return None, "article evidence insufficient"
         publisher = article.get("publisher", {})
         media = publisher.get("name", "") if isinstance(publisher, dict) else ""
         media = media or meta("og:site_name") or u.urlsplit(real).hostname
         return {"url": real, "title": title.strip()[:450], "media": str(media)[:80],
                 "time": t.isoformat(), "evidence": evidence[:2000], "author": str(author)[:120],
-                "exclusive": bool(re.search(r"\[단독\]|\(단독\)|^단독", title))}
-    except Exception:
-        return None
+                "exclusive": bool(re.search(r"\[단독\]|\(단독\)|^단독", title))}, "verified"
+    except Exception as exc:
+        return None, safe_error(exc)
 
 AI_CALLS = 0
 MAX_AI_CALLS = 60
+PROVIDER_STATS = Counter()
+PROVIDER_COOLDOWN = {}
 
-def ai(prompt):
+def validate_rows(result, count):
+    if not isinstance(result, dict) or not isinstance(result.get("items"), list):
+        raise ValueError("invalid AI object")
+    rows = result["items"]
+    if any(not isinstance(x, dict) or type(x.get("id")) is not int for x in rows):
+        raise ValueError("invalid AI row")
+    if sorted(x["id"] for x in rows) != list(range(count)):
+        raise ValueError("incomplete AI batch")
+    for row in rows:
+        if row.get("category") not in CATEGORIES + ["제외"]:
+            raise ValueError("invalid AI category")
+        if any(type(row.get(key)) is not bool for key in ("exclusive", "river", "kim")):
+            raise ValueError("invalid AI flags")
+        if row["river"] and row["kim"]:
+            raise ValueError("invalid AI flags")
+        if row["kim"] and not isinstance(row.get("case"), str):
+            raise ValueError("invalid AI case")
+        if row["category"] != "제외" or row["river"] or row["kim"]:
+            summary = row.get("summary")
+            if not isinstance(summary, list) or not 1 <= len(summary) <= 5 or not all(
+                isinstance(x, str) and 5 <= len(x) <= 450 for x in summary
+            ):
+                raise ValueError("invalid AI summary")
+    return sorted(rows, key=lambda x: x["id"])
+
+def ai(prompt, validator=None):
     global AI_CALLS
-    if AI_CALLS >= MAX_AI_CALLS:
-        raise RuntimeError("local AI call cap")
-    AI_CALLS += 1
-    key = os.environ.get("GEMINI_API_KEY", "")
-    if key:
+    for provider, env in (("Gemini", "GEMINI_API_KEY"), ("Groq", "GROQ_API_KEY")):
+        key = os.environ.get(env, "").strip()
+        if not key:
+            PROVIDER_STATS[provider + " missing"] += 1
+            continue
+        if time.monotonic() < PROVIDER_COOLDOWN.get(provider, 0):
+            PROVIDER_STATS[provider + " cooldown skip"] += 1
+            continue
+        if AI_CALLS >= MAX_AI_CALLS:
+            raise RuntimeError("local AI call cap")
+        AI_CALLS += 1
         try:
-            r = request("POST", "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-lite:generateContent",
-                        headers={"x-goog-api-key": key}, json={"contents":[{"parts":[{"text":prompt}]}],
-                        "generationConfig":{"temperature":0.1,"responseMimeType":"application/json","maxOutputTokens":4096}},
-                        attempts=2)
-            return json.loads(r.json()["candidates"][0]["content"]["parts"][0]["text"])
-        except Exception:
-            print("Gemini: unavailable; trying configured fallback", flush=True)
-    key = os.environ.get("GROQ_API_KEY", "")
-    if key:
-        r = request("POST", "https://api.groq.com/openai/v1/chat/completions",
-                    headers={"Authorization":"Bearer "+key}, json={"model":"openai/gpt-oss-20b",
-                    "messages":[{"role":"user","content":prompt}],"response_format":{"type":"json_object"},
-                    "temperature":0.1,"max_completion_tokens":4096}, attempts=2)
-        return json.loads(r.json()["choices"][0]["message"]["content"])
+            if provider == "Gemini":
+                r = request("POST", "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-lite:generateContent",
+                            headers={"x-goog-api-key": key}, json={"contents":[{"parts":[{"text":prompt}]}],
+                            "generationConfig":{"temperature":0.1,"responseMimeType":"application/json","maxOutputTokens":4096}},
+                            attempts=1)
+                candidate = r.json()["candidates"][0]
+                if candidate.get("finishReason") == "MAX_TOKENS":
+                    raise RuntimeError("AI output truncated")
+                raw = "".join(part.get("text", "") for part in candidate["content"]["parts"] if not part.get("thought"))
+            else:
+                r = request("POST", "https://api.groq.com/openai/v1/chat/completions",
+                            headers={"Authorization":"Bearer "+key}, json={"model":"openai/gpt-oss-20b",
+                            "messages":[{"role":"user","content":prompt}],"response_format":{"type":"json_object"},
+                            "temperature":0.1,"max_completion_tokens":4096}, attempts=1)
+                choice = r.json()["choices"][0]
+                if choice.get("finish_reason") == "length":
+                    raise RuntimeError("AI output truncated")
+                raw = choice["message"]["content"]
+            result = json.loads(raw)
+            if validator:
+                validator(result)
+            PROVIDER_STATS[provider + " OK"] += 1
+            return result
+        except Exception as exc:
+            reason = safe_error(exc)
+            PROVIDER_STATS[provider + " " + reason] += 1
+            print("AI", provider, ":", reason, flush=True)
+            if reason in ("HTTP 401", "HTTP 403", "HTTP 404"):
+                PROVIDER_COOLDOWN[provider] = float("inf")
+            elif reason == "HTTP 429":
+                PROVIDER_COOLDOWN[provider] = time.monotonic() + 60
     raise RuntimeError("AI unavailable")
+
+def classify(batch):
+    payload = [{**a, "id": i} for i, a in enumerate(batch)]
+    result = ai(RULES + "\n" + json.dumps(payload, ensure_ascii=False),
+                lambda data: validate_rows(data, len(batch)))
+    return validate_rows(result, len(batch))
+
+def classify_with_recovery(batch):
+    # A malformed response must not discard an entire batch silently.
+    try:
+        rows = classify(batch)
+        return list(zip(batch, rows)), 0
+    except Exception as exc:
+        print("classification batch", len(batch), ":", safe_error(exc), flush=True)
+        if len(batch) == 1 or AI_CALLS >= MAX_AI_CALLS or all(
+            not os.environ.get(env, "").strip() or time.monotonic() < PROVIDER_COOLDOWN.get(provider, 0)
+            for provider, env in (("Gemini", "GEMINI_API_KEY"), ("Groq", "GROQ_API_KEY"))
+        ):
+            return [], len(batch)
+        mid = len(batch) // 2
+        left, le = classify_with_recovery(batch[:mid])
+        right, re_count = classify_with_recovery(batch[mid:])
+        return left + right, le + re_count
 
 def rt(text, bold=False, link=None):
     obj = {"type":"text","text":{"content":str(text)[:1900]}}
@@ -279,6 +383,8 @@ def block(kind, text):
         {"is_toggleable":True} if kind.startswith("heading_") else {})}}
 
 def title_of(b):
+    if b.get("type") == "child_page":
+        return b.get("child_page", {}).get("title", "").strip()
     return "".join(x.get("plain_text", x.get("text",{}).get("content",""))
                    for x in b.get(b.get("type",""),{}).get("rich_text",[])).strip()
 
@@ -300,7 +406,46 @@ class Notion:
             result += r["results"]
             if not r.get("has_more"): return result
             cursor = r["next_cursor"]
-    def ensure(self, parent, name, kind, ordered=False):
+    def child_page(self, parent, name, optional=False):
+        children = self.children(parent)
+        matches = [b["id"] for b in children if b.get("type") == "child_page" and title_of(b) == name]
+        # Support Notion link-to-page blocks without logging IDs or page contents.
+        for b in children:
+            if b.get("type") == "link_to_page" and b.get("link_to_page", {}).get("type") == "page_id":
+                bid = b["link_to_page"]["page_id"]
+                page = self.api("GET", "pages/" + bid)
+                title = next((v.get("title", []) for v in page.get("properties", {}).values() if v.get("type") == "title"), [])
+                if "".join(x.get("plain_text", x.get("text", {}).get("content", "")) for x in title).strip() == name:
+                    matches.append(bid)
+        matches = list(dict.fromkeys(matches))
+        if not matches and optional:
+            return None
+        if len(matches) != 1:
+            raise RuntimeError("missing or duplicate child page")
+        return matches[0]
+
+    def heading(self, parent, name, kind):
+        matches = [b for b in self.children(parent) if title_of(b) == name]
+        if len(matches) != 1 or matches[0]["type"] not in (kind, "toggle"):
+            raise RuntimeError("target structure mismatch")
+        return matches[0]["id"]
+
+    def targets(self, end):
+        # The configured page is the protected hub; it is never an article target.
+        name = f"{end.year}년 {end.month}월 뉴스브리핑"
+        daily = self.child_page(self.page, name, optional=True)
+        river_page = self.child_page(self.page, RIVER)
+        kim_page = self.child_page(self.page, KIM)
+        river = self.heading(river_page, RIVER, "heading_1")
+        kim = self.heading(kim_page, KIM, "heading_1")
+        if not daily:
+            raise RuntimeError("missing monthly page")
+        if len({self.page, daily, river_page, kim_page, river, kim}) != 6:
+            raise RuntimeError("target structure mismatch")
+        self.children(daily)
+        return daily, river, kim
+
+    def ensure(self, parent, name, kind, ordered=False, after=None):
         for attempt in range(3):
             children = self.children(parent)
             matches = [b for b in children if title_of(b)==name]
@@ -309,6 +454,8 @@ class Notion:
                 if matches[0]["type"] not in (kind,"toggle"): raise RuntimeError("wrong heading type")
                 return matches[0]["id"]
             payload = {"children":[block(kind,name)]}
+            if after:
+                payload["after"] = after
             if ordered:
                 prev = None
                 for b in children:
@@ -318,10 +465,16 @@ class Notion:
                     prev = b["id"]
                 if prev: payload["after"] = prev
                 elif children: raise RuntimeError("cannot safely insert before first existing block")
-            try: self.api("PATCH",f"blocks/{parent}/children",json=payload)
-            except Exception:
-                if attempt==2: raise
-                time.sleep(2)
+            try:
+                self.api("PATCH", f"blocks/{parent}/children", json=payload)
+            except Exception as exc:
+                print("heading write:", safe_error(exc), flush=True)
+            matches = [b for b in self.children(parent) if title_of(b) == name]
+            if len(matches) > 1:
+                raise RuntimeError("duplicate target heading")
+            if len(matches) == 1 and matches[0]["type"] in (kind, "toggle"):
+                return matches[0]["id"]
+            time.sleep(2)
         raise RuntimeError("heading readback missing")
     def links(self, parent):
         urls=set()
@@ -400,6 +553,7 @@ def collect(start,end):
       "뉴스타파":"https://www.newstapa.org/",
       "Anthropic":"https://www.anthropic.com/news",
       "Google AI":"https://blog.google/technology/ai/"}
+    list_failures = 0
     for name,url in lists.items():
         try:
             soup=BeautifulSoup(public_get(url).content,"html.parser")
@@ -408,8 +562,11 @@ def collect(start,end):
                 if safe_public_url(link) and re.search(r"article/|articleView|endPage|/article/NB|newsId=|CNTN_CD=|ReadNews|/news/[^/?]+|/blog/[^/?]+",link,re.I):
                     candidates.setdefault(link,{"url":link,"title":x.get_text(" ",strip=True),"feed":name})
             print("source "+name+": list attempted; coverage unverified",flush=True)
-        except Exception: print("source "+name+": unavailable",flush=True)
-    metric("source failures",failed)
+        except Exception as exc:
+            print("source", name, ":", safe_error(exc), flush=True)
+            list_failures += 1
+    metric("feed failures", failed)
+    metric("archive access failures", list_failures)
     metric("candidate total",len(candidates))
     direct=[a for a in candidates.values() if safe_public_url(a["url"]) and "news.google.com" not in a["url"]]
     metric("direct candidates",len(direct))
@@ -421,13 +578,24 @@ def collect(start,end):
     while any(groups.values()) and len(queue)<180:
         for rows in groups.values():
             if rows and len(queue)<180: queue.append(rows.pop(0))
-    verified={}
+    verified = {}
+    reasons = Counter()
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
-        for a in ex.map(lambda a:original(a,start,end),queue):
-            if a: verified.setdefault(a["url"],a)
-    metric("verified originals",len(verified))
-    metric("not verified or not attempted",len(direct)-len(verified))
+        for a, reason in ex.map(lambda a: original(a, start, end), queue):
+            if a:
+                verified.setdefault(a["url"], a)
+            else:
+                reasons[reason] += 1
+    metric("direct attempted", len(queue))
+    metric("direct deferred by safety cap", len(direct) - len(queue))
+    metric("verified originals", len(verified))
+    for reason, count in sorted(reasons.items()):
+        metric("original skipped: " + reason, count)
     return sorted(verified.values(),key=lambda a:a["time"]), {normalize(a["url"]) for a in direct if normalize(a["url"])}
+
+def validate_check(result):
+    if not isinstance(result, dict) or result.get("ok") is not True:
+        raise RuntimeError("AI authentication check failed")
 
 def main():
     p=argparse.ArgumentParser()
@@ -436,28 +604,36 @@ def main():
     args=p.parse_args()
     start,end=window(args.date)
     notion=Notion()
-    root=notion.children(notion.page)
-    if not root: raise RuntimeError("target page empty; refuse write")
-    if not all(any(title_of(b)==h for b in root) for h in (RIVER,KIM)):
-        raise RuntimeError("target structure mismatch")
-    print("Notion read and target structure: OK",flush=True)
-    test=ai('Return exactly {"ok":true} as JSON.')
+    daily_page, river, kim = notion.targets(end.date())
+    print("Notion monthly and independent targets: OK (hub read-only)", flush=True)
+    test=ai('Return exactly {"ok":true} as JSON.', lambda result: validate_check(result))
     if test.get("ok") is not True: raise RuntimeError("AI authentication check failed")
     print("AI check: OK",flush=True)
-    if args.mode=="check": return
+    if args.mode=="check":
+        for reason, count in sorted(PROVIDER_STATS.items()):
+            metric("AI outcome: " + reason, count)
+        return
     articles,pending=collect(start,end)
     if args.mode=="write": store_checkpoint(end,pending)
     if not articles: raise RuntimeError("no verified originals")
     # No writes before target and source verification.
-    day=notion.ensure(notion.page,day_title(end.date()),"heading_1",True) if args.mode=="write" else None
-    sections={c:notion.ensure(day,c,"heading_2") for c in CATEGORIES} if day else {}
-    existing={c:notion.links(x) for c,x in sections.items()}
+    day = notion.ensure(daily_page, day_title(end.date()), "heading_1", True) if args.mode == "write" else None
+    sections = {}
+    if day:
+        # Refuse ambiguous ordering rather than modify existing sections.
+        prior = [title_of(b) for b in notion.children(day) if b["type"] in ("heading_2", "toggle")]
+        if prior != [c for c in CATEGORIES if c in prior]:
+            raise RuntimeError("existing date heading structure differs; refuse further writes")
+        if prior and CATEGORIES[0] not in prior:
+            raise RuntimeError("existing date heading structure differs; refuse further writes")
+        previous = None
+        for c in CATEGORIES:
+            sections[c] = notion.ensure(day, c, "heading_2", after=previous)
+            previous = sections[c]
     if day:
         headings=[b for b in notion.children(day) if b["type"] in ("heading_2","toggle")]
         if [title_of(b) for b in headings] != CATEGORIES:
             raise RuntimeError("existing date heading structure differs; refuse further writes")
-    river=next(b["id"] for b in root if title_of(b)==RIVER)
-    kim=next(b["id"] for b in root if title_of(b)==KIM)
     selected=saved=errors=0
     done=set()
     def checkpoint(a):
@@ -466,44 +642,33 @@ def main():
     # Small batches: each validated article is saved before the next batch.
     for offset in range(0,len(articles),4):
         batch=articles[offset:offset+4]
-        payload=[{**a,"id":i} for i,a in enumerate(batch)]
-        try:
-            result=ai(RULES+"\n"+json.dumps(payload,ensure_ascii=False))
-            rows=result["items"]
-            if sorted(x["id"] for x in rows)!=list(range(len(batch))): raise ValueError("incomplete AI batch")
-        except Exception:
-            errors+=len(batch)
-            continue
-        for b in rows:
-            a=batch[b["id"]]
-            cat=b.get("category")
-            if cat == "제외" and not b.get("river") and not b.get("kim"):
+        rows, failed = classify_with_recovery(batch)
+        errors += failed
+        for a, b in rows:
+            cat = b["category"]
+            if cat == "제외" and not b["river"] and not b["kim"]:
                 checkpoint(a)
                 continue
-            if cat not in CATEGORIES and not b.get("river") and not b.get("kim"):
-                errors+=1
-                continue
-            summary=b.get("summary")
-            if not isinstance(summary,list) or not 1<=len(summary)<=5 or not all(isinstance(x,str) and 5<=len(x)<=450 for x in summary):
-                errors+=1
-                continue
+            summary = b["summary"]
             # Independent conservative checks: don't trust model-created author/URL/time/heading.
             river_ok=bool(b.get("river") and "한강버스" in (a["title"]+a["evidence"]))
             kim_ok=bool(b.get("kim") and "ohmynews.com" in a["url"] and "김종훈" in a["author"])
-            selected+=1
+            if (b["river"] and not river_ok) or (b["kim"] and not kim_ok):
+                print("article classification: author or subject mismatch", flush=True)
+                errors += 1
+                continue
+            if not river_ok and cat not in CATEGORIES and not kim_ok:
+                print("article classification: invalid target category", flush=True)
+                errors += 1
+                continue
+            selected += 1
             if not day: continue
             try:
-                if (b.get("river") and not river_ok) or (b.get("kim") and not kim_ok):
-                    errors+=1
-                    continue
                 if river_ok:
                     rd=dt.datetime.fromisoformat(a["time"]).date()
                     parent=notion.ensure(river,day_title(rd),"heading_2",True)
                     saved+=notion.save(parent,a,summary)
                 else:
-                    if cat not in CATEGORIES:
-                        errors+=1
-                        continue
                     if kim_ok: cat=CATEGORIES[1]
                     already=[c for c in CATEGORIES[:-1] if a["url"] in notion.links(sections[c])]
                     if not already:
@@ -519,15 +684,18 @@ def main():
                     if len(matches)==1:
                         saved+=notion.save(matches[0]["id"],a,summary)
                     else:
-                        errors+=1
-                        continue
+                        raise RuntimeError("missing or duplicate case heading")
                 checkpoint(a)
-            except Exception:
-                errors+=1
+            except Exception as exc:
+                print("article save:", safe_error(exc), flush=True)
+                errors += 1
         metric("processed originals",min(offset+4,len(articles)))
     metric("selected",selected)
     metric("new verified writes",saved)
     metric("processing errors",errors)
+    metric("AI calls", AI_CALLS)
+    for reason, count in sorted(PROVIDER_STATS.items()):
+        metric("AI outcome: " + reason, count)
     # This version cannot certify exhaustive coverage of all four broadcast archives.
     print("PARTIAL: broadcast/archive coverage not certified",flush=True)
     if errors: raise RuntimeError("incomplete processing")
@@ -539,5 +707,5 @@ if __name__=="__main__":
         main()
     except Exception as exc:
         # Avoid accidental secret or private-content exposure in a public Actions log.
-        print("FAILED:", type(exc).__name__, flush=True)
+        print("FAILED:", safe_error(exc), flush=True)
         raise SystemExit(1) from None
