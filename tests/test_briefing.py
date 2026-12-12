@@ -7,6 +7,7 @@ import briefing as b
 class BriefingTests(unittest.TestCase):
     def setUp(self):
         b.AI_CALLS = 0
+        b.GEMINI_MODEL = "test-flash-lite"
         b.PROVIDER_STATS.clear()
         b.PROVIDER_COOLDOWN.clear()
 
@@ -63,6 +64,30 @@ class BriefingTests(unittest.TestCase):
     def test_log_does_not_expose_payload(self):
         self.assertEqual(b.safe_error(RuntimeError("HTTP 429")), "HTTP 429")
         self.assertEqual(b.safe_error(RuntimeError("private payload secret")), "RuntimeError")
+
+    def test_public_report(self):
+        import tempfile
+        from pathlib import Path
+        row = {"title":"<검증 기사>", "media":"매체", "time":"2026-12-12T12:00:00+09:00",
+               "url":"https://www.yna.co.kr/view/TEST","category":b.CATEGORIES[0],
+               "summary":["공개 기사 요약"],"exclusive":True,"kim":False,"case":"","status":"시험"}
+        report = {"window":"test","mode":"dry-run","status":"부분 완료","metrics":{},
+                  "articles":[row],"pending":[],"sources":[]}
+        with tempfile.TemporaryDirectory() as d:
+            b.render_report(report, Path(d))
+            content = (Path(d)/"briefing.html").read_text(encoding="utf-8")
+            self.assertIn("&lt;검증 기사&gt;",content)
+            self.assertIn("https://www.yna.co.kr/view/TEST",content)
+            self.assertIn("공개 기사 요약",content)
+            self.assertEqual(json.loads((Path(d)/"briefing.json").read_text())["articles"],[row])
+
+    def test_gemini_model_discovery(self):
+        b.GEMINI_MODEL = None
+        response = Mock()
+        response.json.return_value = {"models":[{"name":"models/gemini-3.5-flash-lite",
+                                        "supportedGenerationMethods":["generateContent"]}]}
+        with patch.object(b,"request",return_value=response):
+            self.assertEqual(b.gemini_model("test"),"gemini-3.5-flash-lite")
 
 if __name__ == "__main__":
     unittest.main()

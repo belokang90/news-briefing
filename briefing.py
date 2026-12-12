@@ -4,6 +4,7 @@ from collections import Counter
 import concurrent.futures
 import datetime as dt
 import hashlib
+import html
 import json
 import os
 import re
@@ -83,7 +84,7 @@ def safe_error(exc):
     allowed = {
         "network error", "request exhausted", "unapproved source", "robots restriction",
         "robots unavailable", "source too large", "redirect limit", "local AI call cap",
-        "AI unavailable", "invalid AI object", "incomplete AI batch", "invalid AI row",
+        "AI unavailable", "Gemini Flash-Lite model unavailable", "invalid AI object", "incomplete AI batch", "invalid AI row",
         "invalid AI category", "invalid AI summary", "invalid AI flags", "invalid AI case",
         "AI output truncated", "AI authentication check failed", "target structure mismatch",
         "missing monthly page", "missing or duplicate child page", "duplicate target heading",
@@ -91,7 +92,7 @@ def safe_error(exc):
         "heading readback missing", "article not verified after write",
         "existing date heading structure differs; refuse further writes",
         "incomplete processing", "coverage not certified", "no verified originals",
-        "target page empty; refuse write", "missing or duplicate case heading"
+        "target page empty; refuse write", "missing or duplicate case heading", "duplicate article URL", "existing article URL missing"
     }
     if isinstance(exc, (RuntimeError, ValueError)) and message in allowed:
         return message
@@ -274,6 +275,7 @@ def original(candidate, start, end):
 
 AI_CALLS = 0
 MAX_AI_CALLS = 60
+GEMINI_MODEL = None
 PROVIDER_STATS = Counter()
 PROVIDER_COOLDOWN = {}
 
@@ -302,6 +304,22 @@ def validate_rows(result, count):
                 raise ValueError("invalid AI summary")
     return sorted(rows, key=lambda x: x["id"])
 
+def gemini_model(key):
+    global GEMINI_MODEL
+    if GEMINI_MODEL:
+        return GEMINI_MODEL
+    # Only use an available Flash-Lite model; do not switch to premium tiers.
+    data = request("GET", "https://generativelanguage.googleapis.com/v1beta/models",
+                   headers={"x-goog-api-key": key}, params={"pageSize": 100}, attempts=1).json()
+    names = {x.get("name", "").removeprefix("models/") for x in data.get("models", [])
+             if "generateContent" in x.get("supportedGenerationMethods", [])}
+    preferred = ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-2.5-flash-lite")
+    GEMINI_MODEL = next((name for name in preferred if name in names), None)
+    if not GEMINI_MODEL:
+        raise RuntimeError("Gemini Flash-Lite model unavailable")
+    print("Gemini model:", GEMINI_MODEL, flush=True)
+    return GEMINI_MODEL
+
 def ai(prompt, validator=None):
     global AI_CALLS
     for provider, env in (("Gemini", "GEMINI_API_KEY"), ("Groq", "GROQ_API_KEY")):
@@ -317,7 +335,7 @@ def ai(prompt, validator=None):
         AI_CALLS += 1
         try:
             if provider == "Gemini":
-                r = request("POST", "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-lite:generateContent",
+                r = request("POST", "https://generativelanguage.googleapis.com/v1beta/models/" + gemini_model(key) + ":generateContent",
                             headers={"x-goog-api-key": key}, json={"contents":[{"parts":[{"text":prompt}]}],
                             "generationConfig":{"temperature":0.1,"responseMimeType":"application/json","maxOutputTokens":4096}},
                             attempts=1)
@@ -329,7 +347,7 @@ def ai(prompt, validator=None):
                 r = request("POST", "https://api.groq.com/openai/v1/chat/completions",
                             headers={"Authorization":"Bearer "+key}, json={"model":"openai/gpt-oss-20b",
                             "messages":[{"role":"user","content":prompt}],"response_format":{"type":"json_object"},
-                            "temperature":0.1,"max_completion_tokens":4096}, attempts=1)
+                            "temperature":0.1,"reasoning_effort":"low","max_completion_tokens":4096}, attempts=1)
                 choice = r.json()["choices"][0]
                 if choice.get("finish_reason") == "length":
                     raise RuntimeError("AI output truncated")
@@ -343,7 +361,7 @@ def ai(prompt, validator=None):
             reason = safe_error(exc)
             PROVIDER_STATS[provider + " " + reason] += 1
             print("AI", provider, ":", reason, flush=True)
-            if reason in ("HTTP 401", "HTTP 403", "HTTP 404"):
+            if reason in ("HTTP 401", "HTTP 403", "HTTP 404", "Gemini Flash-Lite model unavailable"):
                 PROVIDER_COOLDOWN[provider] = float("inf")
             elif reason == "HTTP 429":
                 PROVIDER_COOLDOWN[provider] = time.monotonic() + 60
@@ -396,7 +414,7 @@ class Notion:
     def api(self, method, path, **kwargs):
         # Mutations are not blindly retried (ambiguous failures can duplicate).
         return request(method,"https://api.notion.com/v1/"+path.lstrip("/"),
-                       headers=self.headers, attempts=1 if method=="PATCH" else 3, **kwargs).json()
+                       headers=self.headers, attempts=1 if method in ("PATCH", "POST") else 3, **kwargs).json()
     def children(self, bid):
         result, cursor = [], None
         while True:
@@ -430,7 +448,7 @@ class Notion:
             raise RuntimeError("target structure mismatch")
         return matches[0]["id"]
 
-    def targets(self, end):
+    def targets(self, end, allow_missing_month=False):
         # The configured page is the protected hub; it is never an article target.
         name = f"{end.year}년 {end.month}월 뉴스브리핑"
         daily = self.child_page(self.page, name, optional=True)
@@ -438,12 +456,31 @@ class Notion:
         kim_page = self.child_page(self.page, KIM)
         river = self.heading(river_page, RIVER, "heading_1")
         kim = self.heading(kim_page, KIM, "heading_1")
-        if not daily:
+        if not daily and not allow_missing_month:
             raise RuntimeError("missing monthly page")
-        if len({self.page, daily, river_page, kim_page, river, kim}) != 6:
+        ids = [self.page, river_page, kim_page, river, kim] + ([daily] if daily else [])
+        if len(set(ids)) != len(ids):
             raise RuntimeError("target structure mismatch")
-        self.children(daily)
+        if daily:
+            self.children(daily)
         return daily, river, kim
+
+    def create_month(self, end):
+        name = f"{end.year}년 {end.month}월 뉴스브리핑"
+        for attempt in range(2):
+            existing = self.child_page(self.page, name, optional=True)
+            if existing:
+                return existing
+            try:
+                self.api("POST", "pages", json={"parent": {"page_id": self.page},
+                         "properties": {"title": {"type": "title", "title": [rt(name)]}}})
+            except Exception as exc:
+                print("monthly page creation:", safe_error(exc), flush=True)
+            time.sleep(2)
+            existing = self.child_page(self.page, name, optional=True)
+            if existing:
+                return existing
+        raise RuntimeError("missing monthly page")
 
     def ensure(self, parent, name, kind, ordered=False, after=None):
         for attempt in range(3):
@@ -476,18 +513,22 @@ class Notion:
                 return matches[0]["id"]
             time.sleep(2)
         raise RuntimeError("heading readback missing")
-    def links(self, parent):
-        urls=set()
+    def link_counts(self, parent):
+        urls=Counter()
         for b in self.children(parent):
             for x in b.get(b["type"],{}).get("rich_text",[]):
                 link=x.get("href") or (x.get("text",{}).get("link") or {}).get("url")
-                if link: urls.add(normalize(link))
-            if b.get("has_children"): urls.update(self.links(b["id"]))
+                if link and normalize(link): urls[normalize(link)] += 1
+            if b.get("has_children"): urls.update(self.link_counts(b["id"]))
         return urls
+    def links(self, parent):
+        return set(self.link_counts(parent))
     def save(self, parent, a, summary, cross=False):
         url = a["url"]
         for attempt in range(3):
-            if url in self.links(parent): return False
+            before = self.link_counts(parent)
+            if before[url] > 1: raise RuntimeError("duplicate article URL")
+            if before[url] == 1: return False
             t = dt.datetime.fromisoformat(a["time"]).strftime("%Y-%m-%d %H:%M")
             rich = [rt(a["title"],True),rt(" — "+a["media"]+" · "+t+".\n")]
             rich += [rt(("관련 분야 본문 참조." if cross else "\n".join(summary))+"\n"),
@@ -496,9 +537,13 @@ class Notion:
                 self.api("PATCH",f"blocks/{parent}/children",
                          json={"children":[{"object":"block","type":"bulleted_list_item",
                                 "bulleted_list_item":{"rich_text":rich}}]})
-            except Exception:
-                if attempt==2 and url not in self.links(parent): raise
-            if url in self.links(parent): return True
+            except Exception as exc:
+                print("article write attempt:", safe_error(exc), flush=True)
+            after = self.link_counts(parent)
+            if after[url] > 1: raise RuntimeError("duplicate article URL")
+            if any(after[key] < count for key, count in before.items()):
+                raise RuntimeError("existing article URL missing")
+            if after[url] == 1: return True
             time.sleep(2)
         raise RuntimeError("article not verified after write")
 
@@ -529,7 +574,7 @@ def store_checkpoint(end, pending):
         "pending":sorted(set(pending))}, ensure_ascii=False).encode()))
     tmp.replace(path)
 
-def collect(start,end):
+def collect(start,end,report=None):
     feeds=dict(FEEDS)
     for i,q in enumerate(QUERIES):
         feeds["search-"+str(i)]="https://news.google.com/rss/search?"+u.urlencode(
@@ -540,12 +585,14 @@ def collect(start,end):
     with concurrent.futures.ThreadPoolExecutor(max_workers=5) as ex:
         for label,rows,ok in ex.map(lambda x: read_feed(*x,start,end),feeds.items()):
             failed += not ok
+            if report is not None:
+                report["sources"].append({"source": label, "status": "RSS 조회" if ok else "RSS 접근 실패", "candidates": len(rows)})
             for a in rows: candidates.setdefault(a["url"],a)
     # Direct independent broadcast list attempts. Never mark list complete just because HTTP succeeds.
     d=start.strftime("%Y%m%d")
     lists={
       "SBS":"https://news.sbs.co.kr/news/programMain.do?broad_date="+d+"&prog_cd=R1",
-      "MBC":"https://imnews.imbc.com/replay/"+str(start.year)+"/nwdesk/",
+      "MBC":"https://imnews.imbc.com/replay/"+str(start.year)+"/nwdesk/index.html",
       "JTBC":"https://news.jtbc.co.kr/program/NG10000002",
       "KBS":"https://news.kbs.co.kr/",
       "김종훈":"https://m.ohmynews.com/NWS_Web/iRoom/articles/news_list.aspx?MEM_CD=00053216",
@@ -562,9 +609,11 @@ def collect(start,end):
                 if safe_public_url(link) and re.search(r"article/|articleView|endPage|/article/NB|newsId=|CNTN_CD=|ReadNews|/news/[^/?]+|/blog/[^/?]+",link,re.I):
                     candidates.setdefault(link,{"url":link,"title":x.get_text(" ",strip=True),"feed":name})
             print("source "+name+": list attempted; coverage unverified",flush=True)
+            if report is not None: report["sources"].append({"source":name,"status":"목록 조회·전체 편성 미검증","candidates":None})
         except Exception as exc:
             print("source", name, ":", safe_error(exc), flush=True)
             list_failures += 1
+            if report is not None: report["sources"].append({"source":name,"status":safe_error(exc),"candidates":None})
     metric("feed failures", failed)
     metric("archive access failures", list_failures)
     metric("candidate total",len(candidates))
@@ -581,11 +630,24 @@ def collect(start,end):
     verified = {}
     reasons = Counter()
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
-        for a, reason in ex.map(lambda a: original(a, start, end), queue):
+        for candidate, (a, reason) in zip(queue, ex.map(lambda a: original(a, start, end), queue)):
             if a:
                 verified.setdefault(a["url"], a)
             else:
                 reasons[reason] += 1
+                if report is not None and reason != "outside date window":
+                    report["pending"].append(public_candidate(candidate, reason))
+    if report is not None:
+        attempted = {a["url"] for a in queue}
+        direct_urls = {a["url"] for a in direct}
+        for candidate in candidates.values():
+            if candidate["url"] not in direct_urls:
+                report["pending"].append(public_candidate(candidate, "원문 URL 미해결"))
+            elif candidate["url"] not in attempted:
+                report["pending"].append(public_candidate(candidate, "실행 안전 한도에 따른 미검증"))
+        report["metrics"].update({"후보":len(candidates), "직접 원문 후보":len(direct), "원문 조회 시도":len(queue),
+                                  "원문 검증":len(verified), "날짜 범위 제외":reasons["outside date window"],
+                                  "RSS 접근 실패":failed,"목록 접근 실패":list_failures})
     metric("direct attempted", len(queue))
     metric("direct deferred by safety cap", len(direct) - len(queue))
     metric("verified originals", len(verified))
@@ -597,80 +659,191 @@ def validate_check(result):
     if not isinstance(result, dict) or result.get("ok") is not True:
         raise RuntimeError("AI authentication check failed")
 
+def public_candidate(a, reason):
+    url = a.get("url", "")
+    # Report only public article/search links, not arbitrary addresses or internal data.
+    parsed = u.urlsplit(url)
+    if not (safe_public_url(url) or parsed.hostname == "news.google.com"):
+        url = ""
+    return {"title": str(a.get("title", ""))[:450], "url": url,
+            "source": str(a.get("feed", a.get("media", "")))[:100],
+            "time": a.get("time", a.get("rss_time", "")), "reason": reason}
+
+def report_article(a, b, category, status):
+    return {"title": a["title"], "media": a["media"], "time": a["time"], "url": a["url"],
+            "category": category, "summary": b["summary"], "exclusive": a["exclusive"],
+            "kim": b["kim"], "case": b.get("case", ""), "status": status}
+
+def render_report(report, directory=Path("reports")):
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / "briefing.json"
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
+    def esc(v):
+        return html.escape(str(v), quote=True)
+    def link(url):
+        parsed = u.urlsplit(url or "")
+        if parsed.scheme in ("https", "http") and (safe_public_url(url) or parsed.hostname == "news.google.com"):
+            return '<a href="' + esc(url) + '" target="_blank" rel="noopener noreferrer">기사 원문</a>'
+        return "원문 링크 미확보"
+    parts = ['<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">',
+             '<title>뉴스브리핑 결과</title><style>body{font:16px/1.65 system-ui,sans-serif;max-width:920px;margin:auto;padding:24px;color:#20242c}h1{font-size:30px}h2{border-bottom:1px solid #d9dde5;padding-bottom:8px;margin-top:32px}article{border-bottom:1px solid #e5e7eb;padding:12px 0}small{color:#525b6a}a{color:#1758ac}details{margin:20px 0}table{border-collapse:collapse;width:100%}td,th{padding:7px;border-bottom:1px solid #ddd;text-align:left}.status{background:#f1f3f5;padding:12px}</style>',
+             '<h1>뉴스브리핑</h1><p>' + esc(report["window"]) + '</p>',
+             '<p class="status">실행 모드: ' + esc(report["mode"]) + ' · 상태: ' + esc(report["status"]) + '</p>',
+             '<p>방송 4사 전체 목록 및 독립 재검색의 완전성은 아직 인증되지 않았습니다. 미확인 기사와 오류는 아래에 별도 표시합니다.</p>',
+             '<h2>처리 현황</h2><table>']
+    for key, value in report["metrics"].items():
+        parts.append("<tr><th>" + esc(key) + "</th><td>" + esc(value) + "</td></tr>")
+    parts.append("</table>")
+    for cat in CATEGORIES + [RIVER, KIM]:
+        parts.append("<h2>" + esc(cat) + "</h2>")
+        rows = [a for a in report["articles"] if a["category"] == cat or
+                (cat == KIM and a["kim"]) or
+                (cat == CATEGORIES[-1] and a["exclusive"] and a["category"] != CATEGORIES[-1])]
+        if not rows:
+            parts.append("<p>이번 실행에서 선정·검증된 기사 없음 (미확인 보도 존재 가능).</p>")
+        for a in sorted(rows, key=lambda x:x["time"]):
+            cross = (cat == CATEGORIES[-1] and a["category"] != cat)
+            parts.append("<article><strong>" + esc(a["title"]) + "</strong><br><small>" +
+                         esc(a["media"] + " · " + a["time"] + " · " + a["status"]) + "</small>")
+            if cat == KIM:
+                parts.append("<p>사건: " + esc(a["case"]) + "</p>")
+            if cross:
+                parts.append("<p>본문: " + esc(a["category"]) + "</p>")
+            else:
+                parts.append("<ul>" + "".join("<li>" + esc(s) + "</li>" for s in a["summary"]) + "</ul>")
+            parts.append(link(a["url"]) + "</article>")
+    parts.append("<h2>수집 경로 확인</h2><table><tr><th>출처</th><th>상태</th><th>후보</th></tr>")
+    for item in report["sources"]:
+        parts.append("<tr><td>" + esc(item["source"]) + "</td><td>" + esc(item["status"]) +
+                     "</td><td>" + esc(item["candidates"] if item["candidates"] is not None else "—") + "</td></tr>")
+    parts.append("</table><details open><summary>미검증·미처리·미저장 목록 (" + str(len(report["pending"])) + "건)</summary>")
+    for item in report["pending"]:
+        parts.append("<article><strong>" + esc(item["title"] or item["source"]) + "</strong><br>" +
+                     esc(item["time"]) + " · " + esc(item["reason"]) + "<br>" + link(item["url"]) + "</article>")
+    parts.append("</details></html>")
+    (directory / "briefing.html").write_text("\n".join(parts), encoding="utf-8")
+
+def update_summary(report):
+    path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if not path:
+        return
+    with open(path, "a", encoding="utf-8") as out:
+        out.write("## 뉴스브리핑 결과\n\n")
+        out.write(report["window"] + " · " + report["mode"] + " · " + report["status"] + "\n\n")
+        for key, val in report["metrics"].items():
+            out.write(f"- {key}: {val}\n")
+        out.write("\n기사 제목·요약·원문 링크·미처리 목록: 실행 페이지 하단 **Artifacts → news-briefing-report** 다운로드 후 briefing.html 열기.\n")
+
 def main():
     p=argparse.ArgumentParser()
     p.add_argument("--date")
     p.add_argument("--mode",choices=["check","dry-run","write"],default="check")
     args=p.parse_args()
     start,end=window(args.date)
+    report = {"window": f"{start:%Y-%m-%d %H:%M} ~ {end:%Y-%m-%d %H:%M} KST",
+              "mode":args.mode, "status":"실행 중", "metrics":{}, "articles":[], "pending":[], "sources":[]}
+    try:
+        run_briefing(args, start, end, report)
+    except Exception as exc:
+        report["status"] = "부분 완료 또는 실패: " + safe_error(exc)
+        raise
+    finally:
+        report["metrics"]["AI 호출"] = AI_CALLS
+        for key, val in sorted(PROVIDER_STATS.items()):
+            report["metrics"]["AI " + key] = val
+        render_report(report)
+        update_summary(report)
+
+def run_briefing(args, start, end, report):
     notion=Notion()
-    daily_page, river, kim = notion.targets(end.date())
-    print("Notion monthly and independent targets: OK (hub read-only)", flush=True)
-    test=ai('Return exactly {"ok":true} as JSON.', lambda result: validate_check(result))
+    daily_page, river, kim = notion.targets(end.date(), allow_missing_month=True)
+    print("Notion monthly and independent targets: OK (hub read-only for article bodies)", flush=True)
+    if not daily_page:
+        print("monthly page absent; only write mode may create it after article verification", flush=True)
+    test=ai('Return exactly {"ok":true} as JSON.', validate_check)
     if test.get("ok") is not True: raise RuntimeError("AI authentication check failed")
     print("AI check: OK",flush=True)
     if args.mode=="check":
-        for reason, count in sorted(PROVIDER_STATS.items()):
-            metric("AI outcome: " + reason, count)
+        report["status"] = "연결 점검 성공 (수집 미실시)"
         return
-    articles,pending=collect(start,end)
+    articles,pending=collect(start,end,report)
     if args.mode=="write": store_checkpoint(end,pending)
     if not articles: raise RuntimeError("no verified originals")
-    # No writes before target and source verification.
-    day = notion.ensure(daily_page, day_title(end.date()), "heading_1", True) if args.mode == "write" else None
+    # Preserve verified but not-yet-classified entries in the report even if processing stops.
+    outstanding = {a["url"]: public_candidate(a, "원문 검증 완료·분류 대기") for a in articles}
+    base_pending = list(report["pending"])
+    def refresh():
+        report["pending"] = base_pending + list(outstanding.values())
+        render_report(report)
+    refresh()
+    day = None
     sections = {}
-    if day:
-        # Refuse ambiguous ordering rather than modify existing sections.
+    if args.mode == "write":
+        if not daily_page:
+            daily_page = notion.create_month(end.date())
+        day = notion.ensure(daily_page, day_title(end.date()), "heading_1", True)
         prior = [title_of(b) for b in notion.children(day) if b["type"] in ("heading_2", "toggle")]
-        if prior != [c for c in CATEGORIES if c in prior]:
-            raise RuntimeError("existing date heading structure differs; refuse further writes")
-        if prior and CATEGORIES[0] not in prior:
+        if prior != [c for c in CATEGORIES if c in prior] or (prior and CATEGORIES[0] not in prior):
             raise RuntimeError("existing date heading structure differs; refuse further writes")
         previous = None
         for c in CATEGORIES:
-            sections[c] = notion.ensure(day, c, "heading_2", after=previous)
+            sections[c] = notion.ensure(day,c,"heading_2",after=previous)
             previous = sections[c]
-    if day:
-        headings=[b for b in notion.children(day) if b["type"] in ("heading_2","toggle")]
-        if [title_of(b) for b in headings] != CATEGORIES:
+        headings = [title_of(b) for b in notion.children(day) if b["type"] in ("heading_2","toggle")]
+        if headings != CATEGORIES:
             raise RuntimeError("existing date heading structure differs; refuse further writes")
-    selected=saved=errors=0
+    selected=saved=errors=excluded=verified_saved=0
     done=set()
     def checkpoint(a):
         done.add(a["url"])
         if day: store_checkpoint(end,pending-done)
-    # Small batches: each validated article is saved before the next batch.
+    def failed_article(a, reason):
+        outstanding[a["url"]] = public_candidate(a, reason)
+    def stats():
+        report["metrics"].update({"선정":selected,"분류 제외":excluded,"신규 저장 위치":saved,
+                                  "저장 확인 기사":verified_saved,"처리 오류":errors})
     for offset in range(0,len(articles),4):
         batch=articles[offset:offset+4]
         rows, failed = classify_with_recovery(batch)
         errors += failed
-        for a, b in rows:
-            cat = b["category"]
-            if cat == "제외" and not b["river"] and not b["kim"]:
+        classified = {a["url"] for a, _ in rows}
+        for a in batch:
+            if a["url"] not in classified:
+                failed_article(a, "AI 분류 실패 또는 호출 제한")
+        for a,b in rows:
+            cat=b["category"]
+            if cat=="제외" and not b["river"] and not b["kim"]:
                 checkpoint(a)
+                outstanding.pop(a["url"], None)
+                excluded += 1
                 continue
-            summary = b["summary"]
-            # Independent conservative checks: don't trust model-created author/URL/time/heading.
-            river_ok=bool(b.get("river") and "한강버스" in (a["title"]+a["evidence"]))
-            kim_ok=bool(b.get("kim") and "ohmynews.com" in a["url"] and "김종훈" in a["author"])
-            if (b["river"] and not river_ok) or (b["kim"] and not kim_ok):
-                print("article classification: author or subject mismatch", flush=True)
-                errors += 1
+            summary=b["summary"]
+            river_ok=bool(b["river"] and "한강버스" in (a["title"]+a["evidence"]))
+            kim_ok=bool(b["kim"] and (u.urlsplit(a["url"]).hostname or "").endswith("ohmynews.com") and "김종훈" in a["author"])
+            if (b["river"] and not river_ok) or (b["kim"] and not kim_ok) or (not river_ok and cat not in CATEGORIES and not kim_ok):
+                errors+=1
+                failed_article(a,"독립 취재 대상 또는 분류 불일치")
                 continue
-            if not river_ok and cat not in CATEGORIES and not kim_ok:
-                print("article classification: invalid target category", flush=True)
-                errors += 1
+            cat=RIVER if river_ok else CATEGORIES[1] if kim_ok else cat
+            selected+=1
+            entry=report_article(a,b,cat,"시험 수집·미저장" if not day else "저장 대기")
+            report["articles"].append(entry)
+            if not day:
+                outstanding.pop(a["url"],None)
                 continue
-            selected += 1
-            if not day: continue
             try:
                 if river_ok:
                     rd=dt.datetime.fromisoformat(a["time"]).date()
                     parent=notion.ensure(river,day_title(rd),"heading_2",True)
                     saved+=notion.save(parent,a,summary)
+                    if a["exclusive"]:
+                        saved+=notion.save(sections[CATEGORIES[-1]],a,summary,True)
                 else:
-                    if kim_ok: cat=CATEGORIES[1]
                     already=[c for c in CATEGORIES[:-1] if a["url"] in notion.links(sections[c])]
+                    if len(already)>1:
+                        raise RuntimeError("duplicate article URL")
                     if not already:
                         saved+=notion.save(sections[cat],a,summary)
                     else:
@@ -678,27 +851,33 @@ def main():
                     if a["exclusive"] and cat!=CATEGORIES[-1]:
                         saved+=notion.save(sections[CATEGORIES[-1]],a,summary,True)
                 if kim_ok:
-                    # Do not create arbitrary AI-generated headings in existing records.
                     name=b.get("case") or ""
-                    matches=[x for x in notion.children(kim) if title_of(x)==name]
-                    if len(matches)==1:
-                        saved+=notion.save(matches[0]["id"],a,summary)
-                    else:
+                    matches=[x for x in notion.children(kim) if title_of(x)==name and x["type"] in ("heading_2","toggle")]
+                    if len(matches)!=1:
                         raise RuntimeError("missing or duplicate case heading")
+                    saved+=notion.save(matches[0]["id"],a,summary)
                 checkpoint(a)
+                verified_saved+=1
+                entry["status"]="저장·재조회 확인 (기존 기록 포함)"
+                outstanding.pop(a["url"],None)
             except Exception as exc:
-                print("article save:", safe_error(exc), flush=True)
-                errors += 1
+                reason=safe_error(exc)
+                print("article save:",reason,flush=True)
+                errors+=1
+                entry["status"]="저장 미완료: "+reason
+                failed_article(a,entry["status"])
+        stats()
+        refresh()
         metric("processed originals",min(offset+4,len(articles)))
+    stats()
+    refresh()
     metric("selected",selected)
     metric("new verified writes",saved)
     metric("processing errors",errors)
-    metric("AI calls", AI_CALLS)
-    for reason, count in sorted(PROVIDER_STATS.items()):
-        metric("AI outcome: " + reason, count)
-    # This version cannot certify exhaustive coverage of all four broadcast archives.
     print("PARTIAL: broadcast/archive coverage not certified",flush=True)
     if errors: raise RuntimeError("incomplete processing")
+    # Never report complete coverage when broadcast archives/search redirects are unresolved.
+    report["status"]="부분 완료: 방송·검색 범위 완전성 미검증"
     if args.mode=="write":
         raise RuntimeError("coverage not certified")
 
@@ -706,6 +885,5 @@ if __name__=="__main__":
     try:
         main()
     except Exception as exc:
-        # Avoid accidental secret or private-content exposure in a public Actions log.
-        print("FAILED:", safe_error(exc), flush=True)
+        print("FAILED:",safe_error(exc),flush=True)
         raise SystemExit(1) from None

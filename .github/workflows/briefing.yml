@@ -6,7 +6,13 @@ on:
         description: "check / dry-run / write"
         type: choice
         options: [check, dry-run, write]
-        default: check
+        default: dry-run
+      date:
+        description: "브리핑 기준일 (YYYY-MM-DD, 비워두면 자동)"
+        type: string
+        required: false
+  schedule:
+    - cron: "0 23 * * *"
   push:
     branches: [main]
     paths: [".github/workflows/briefing.yml"]
@@ -33,5 +39,19 @@ jobs:
           NOTION_PAGE_ID: ${{ secrets.NOTION_PAGE_ID }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
-          MODE: ${{ inputs.mode || 'check' }}
-        run: python briefing.py --mode "$MODE"
+          MODE: ${{ inputs.mode || (github.event_name == 'schedule' && vars.BRIEFING_AUTO_WRITE == 'true' && 'write') || 'dry-run' }}
+          BRIEFING_DATE: ${{ inputs.date }}
+        run: |
+          if [ -n "$BRIEFING_DATE" ]; then
+            python briefing.py --mode "$MODE" --date "$BRIEFING_DATE"
+          else
+            python briefing.py --mode "$MODE"
+          fi
+      - name: Upload news report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: news-briefing-report
+          path: reports/
+          retention-days: 30
+          if-no-files-found: warn
