@@ -89,5 +89,31 @@ class BriefingTests(unittest.TestCase):
         with patch.object(b,"request",return_value=response):
             self.assertEqual(b.gemini_model("test"),"gemini-3.5-flash-lite")
 
+    def test_shortlist_removes_navigation_and_weekly_roundup(self):
+        rows=[{"url":"https://news.sbs.co.kr/news/newsMain.do","title":"정치","feed":"SBS"},
+              {"url":"https://www.newsis.com/view/NISX20261211_0003905698","title":"사진으로 보는 일주일 [뉴시스Pic]","feed":"뉴시스"},
+              {"url":"https://www.yna.co.kr/view/AKR20261211164800004","title":"특검 수사 결과 발표","feed":"연합뉴스"}]
+        self.assertEqual(b.shortlist_candidates(rows),[rows[2]])
+
+    def test_choose_core_caps_and_prioritizes(self):
+        items=[]
+        for i in range(6):
+            a={"url":f"https://www.yna.co.kr/view/AKR{i}","title":"정부 정책 발표",
+               "time":f"2026-12-12T06:0{i}:00+09:00","exclusive":False}
+            row={**self.row(),"priority":i%5+1,"event":f"구체적 정책 발표 {i}"}
+            items.append((a,row,b.CATEGORIES[0]))
+        chosen=b.choose_core(items)
+        self.assertEqual(len(chosen),3)
+        self.assertEqual(sorted(row["priority"] for _,row,_ in chosen),[3,4,5])
+        self.assertEqual(b.choose_core([]),[])
+
+    def test_core_cross_reference_cap(self):
+        items=[]
+        for i in range(4):
+            a={"url":f"https://www.yna.co.kr/view/AKR{i}","title":"단독 정부 정책 발표",
+               "time":f"2026-12-12T06:0{i}:00+09:00","exclusive":True}
+            items.append((a,{**self.row(),"priority":4},b.CATEGORIES[i]))
+        self.assertEqual(len(b.choose_core(items)),3)
+
 if __name__ == "__main__":
     unittest.main()
