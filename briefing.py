@@ -39,6 +39,7 @@ FEEDS = {
     "뉴시스 사회": "https://www.newsis.com/RSS/society.xml",
     "뉴시스 국제": "https://www.newsis.com/RSS/international.xml",
     "SBS": "https://news.sbs.co.kr/news/newsflashRssFeed.do",
+    "SBS 8뉴스": "https://news.sbs.co.kr/news/ReplayRssFeed.do?prog_cd=R1",
     "뉴시스 IT": "https://www.newsis.com/RSS/health.xml",
     "뉴시스 산업": "https://www.newsis.com/RSS/industry.xml",
     "뉴시스 수도권": "https://www.newsis.com/RSS/met.xml",
@@ -624,7 +625,7 @@ def article_url(url):
     if host.endswith("imbc.com"):
         return bool(re.search(r"/article/\d+",path))
     if host.endswith("jtbc.co.kr"):
-        return bool(re.search(r"/article/(?:NB)?\d+",path) or query.get("news_id"))
+        return bool(re.search(r"/(?:article|video)/(?:NB)?\d+",path) or query.get("news_id"))
     if host.endswith("yna.co.kr"):
         return bool(re.search(r"/(?:view|article)/AKR\d+",path))
     if host.endswith("newsis.com"):
@@ -636,12 +637,24 @@ def article_url(url):
 def publisher_key(url):
     host = (u.urlsplit(url).hostname or "").lower()
     return ".".join(host.split(".")[-2:])
+def broadcast_key(url):
+    host = (u.urlsplit(url).hostname or "").lower()
+    for suffix, name in (("imbc.com", "MBC"), ("kbs.co.kr", "KBS"), ("sbs.co.kr", "SBS"), ("jtbc.co.kr", "JTBC")):
+        if host == suffix or host.endswith("." + suffix):
+            return name
+    return ""
+
+def broadcast_exclusive_candidate(a):
+    return bool(broadcast_key(a["url"]) and re.search(r"\[단독\]|\(단독\)|^단독|\[다시\s*간다\]|\[다시간다\]|\[탐사[^\]]*\]", html.unescape(a.get("title","")).strip()))
+
 def candidate_groups(a):
     title = html.unescape(a.get("title","")).strip()
     feed = a.get("feed","")
     if re.search(LOW_VALUE,title,re.I):
         return []
     matches = [c for c,pattern in PATTERNS.items() if re.search(pattern,title)]
+    if broadcast_exclusive_candidate(a) and CATEGORIES[-1] not in matches:
+        matches.append(CATEGORIES[-1])
     if feed == "김종훈" and KIM not in matches:
         matches.append(KIM)
     if feed in ("OpenAI","Google DeepMind","Anthropic","Google AI") and CATEGORIES[2] not in matches:
@@ -671,6 +684,14 @@ def shortlist_candidates(direct):
         for c in candidate_groups(a):
             buckets[c].append(a)
     queue, used = [], set()
+    # Independently reserve original checks for each broadcaster’s marked reporting.
+    for broadcaster in ("MBC", "KBS", "SBS", "JTBC"):
+        rows = [a for a in direct if article_url(a["url"]) and broadcast_exclusive_candidate(a) and broadcast_key(a["url"]) == broadcaster]
+        rows.sort(key=lambda a:(not bool(a.get("rss_time")), -candidate_score(a,CATEGORIES[-1]), a.get("rss_time",""), a["url"]))
+        for a in rows[:8]:
+            if a["url"] not in used:
+                queue.append(a)
+                used.add(a["url"])
     for c, group in buckets.items():
         # Sort by relevance, then select across publishers to reduce wire-service bias.
         group.sort(key=lambda a:(-candidate_score(a,c),a.get("rss_time",""),a["url"]))
@@ -741,8 +762,8 @@ def collect(start,end,report=None):
     lists={
       "SBS":"https://news.sbs.co.kr/news/programMain.do?broad_date="+d+"&prog_cd=R1",
       "MBC":"https://imnews.imbc.com/replay/"+str(start.year)+"/nwdesk/index.html",
-      "JTBC":"https://news.jtbc.co.kr/program/NG10000002",
-      "KBS":"https://news.kbs.co.kr/",
+      "JTBC":"https://news.jtbc.co.kr/program/NG10000002?searchDate="+d,
+      "KBS":"https://news.kbs.co.kr/news/pc/main/main.html",
       "김종훈":"https://m.ohmynews.com/NWS_Web/iRoom/articles/news_list.aspx?MEM_CD=00053216",
       "뉴스토마토":"https://www.newstomato.com/",
       "뉴스타파":"https://www.newstapa.org/",
@@ -771,14 +792,22 @@ def collect(start,end,report=None):
     queue=shortlist_candidates(direct)
     verified = {}
     reasons = Counter()
+    audit = {a["url"]:{**public_candidate(a,"원문 조회 대상 외"),"broadcaster":broadcast_key(a["url"])} for a in direct if broadcast_exclusive_candidate(a)}
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
         for candidate, (a, reason) in zip(queue, ex.map(lambda a: original(a, start, end), queue)):
+            if candidate["url"] in audit:
+                audit[candidate["url"]]["reason"] = "원문 검증 완료" if a else reason
+                if a:
+                    audit[candidate["url"]]["canonical_url"] = a["url"]
+                    audit[candidate["url"]]["time"] = a["time"]
+                    audit[candidate["url"]]["title"] = a["title"]
             if a:
                 verified.setdefault(a["url"], a)
             else:
                 reasons[reason] += 1
                 # Routine candidate failures are counted, not dumped into the briefing.
     if report is not None:
+        report["broadcast_audit"] = list(audit.values())
         report["candidate_failures"] = dict(reasons)
         report["metrics"].update({"후보":len(candidates), "직접 원문 후보":len(direct), "핵심 후보 원문 조회":len(queue),
                                   "원문 검증":len(verified), "날짜 범위 제외":reasons["outside date window"],
@@ -851,6 +880,10 @@ def render_report(report, directory=Path("reports")):
             else:
                 parts.append("<ul>" + "".join("<li>" + esc(s) + "</li>" for s in a["summary"]) + "</ul>")
             parts.append(link(a["url"]) + "</article>")
+    parts.append("<h2>방송사 단독·탐사 후보 대조 (전체 범위 미확정)</h2><table><tr><th>방송사</th><th>기사</th><th>검증 결과</th></tr>")
+    for item in report.get("broadcast_audit", []):
+        parts.append("<tr><td>"+esc(item["broadcaster"])+"</td><td>"+esc(item["title"])+" "+link(item["url"])+"</td><td>"+esc(item["reason"])+"</td></tr>")
+    parts.append("</table>")
     parts.append("<h2>수집 경로 확인</h2><table><tr><th>출처</th><th>상태</th><th>후보</th></tr>")
     for item in report["sources"]:
         parts.append("<tr><td>" + esc(item["source"]) + "</td><td>" + esc(item["status"]) +
@@ -960,6 +993,8 @@ def run_briefing(args, start, end, report):
                 outstanding.pop(a["url"], None)
                 excluded += 1
                 continue
+            if broadcast_key(a["url"]) and b["exclusive"] and broadcast_exclusive_candidate(a):
+                a["exclusive"] = True
             summary=b["summary"]
             river_ok=bool(b["river"] and "한강버스" in (a["title"]+a["evidence"]))
             kim_ok=bool(b["kim"] and (u.urlsplit(a["url"]).hostname or "").endswith("ohmynews.com") and "김종훈" in a["author"])
@@ -980,6 +1015,12 @@ def run_briefing(args, start, end, report):
         metric("processed originals",min(offset+4,len(articles)))
     core=choose_core(eligible)
     selected=len(core)
+    selected_urls = {a["url"] for a, _, _ in core}
+    for item in report.get("broadcast_audit", []):
+        if item.get("canonical_url") in selected_urls:
+            item["reason"] = "최종 선정"
+        elif item["reason"] == "원문 검증 완료":
+            item["reason"] = "원문 확인·최종 미선정 (분류/중복/우선순위 점검 필요)"
     report["metrics"]["우선순위·중복으로 제외"]=len(eligible)-selected
     for a,b,cat in eligible:
         if not any(x[0]["url"]==a["url"] for x in core):
