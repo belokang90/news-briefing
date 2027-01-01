@@ -161,6 +161,28 @@ class BriefingTests(unittest.TestCase):
         b2={**a,"url":"https://news.kbs.co.kr/news/view.do?ncd=8752674"}
         self.assertEqual(len(b.choose_core([(a,{**self.row(),"priority":4},b.CATEGORIES[-1]),(b2,{**self.row(),"priority":4},b.CATEGORIES[-1])])),1)
 
+    def test_jtbc_flight_utf8_frame(self):
+        from bs4 import BeautifulSoup
+        body='<div id="div_ND10787569" class="jtbc_vod">[앵커]<br>'+("보도의 핵심 내용을 확인합니다. "*12)+"[기자]</div>"
+        frame="82:T"+format(len(body.encode("utf-8")),"x")+","+body+"83:[]\n"
+        script="self.__next_f.push("+json.dumps([1,frame],ensure_ascii=False)+")"
+        soup=BeautifulSoup("<script>"+script+"</script>","html.parser")
+        self.assertIn("[앵커]",b.jtbc_flight_body(soup))
+        response=Mock()
+        response.url="https://news.jtbc.co.kr/article/NB12335739"
+        response.content=('<meta property="og:title" content="[단독] 추가 의견서"><script type="application/ld+json">'+json.dumps({"@type":"NewsArticle","headline":"[단독] 추가 의견서","datePublished":"2026-12-31T19:57+09:00"})+'</script><script>'+script+'</script>').encode()
+        with patch.object(b,"public_get",return_value=response):
+            a,reason=b.original({"url":response.url},*b.window("2027-01-01"))
+        self.assertEqual(reason,"verified")
+        self.assertEqual(a["time"],"2026-12-31T19:57:00+09:00")
+        self.assertTrue(a["exclusive"])
+
+    def test_jtbc_latest_sitemap_cdata(self):
+        xml='<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:n="http://www.google.com/schemas/sitemap-news/0.9"><url><loc>https://news.jtbc.co.kr/article/NB12335736</loc><n:news><title>&lt;![CDATA[[단독] 보안 점검]]&gt;</title><publication_date>2026-12-31T20:21:00+09:00</publication_date></n:news></url></urlset>'
+        rows=b.jtbc_news_rows(xml.encode(),*b.window("2027-01-01"))
+        self.assertEqual(rows[0]["title"],"[단독] 보안 점검")
+        self.assertEqual(rows[0]["listing_time"],"2026-12-31T20:21:00+09:00")
+
 if __name__ == "__main__":
     unittest.main()
 

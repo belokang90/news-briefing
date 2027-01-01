@@ -1,18 +1,58 @@
-name: JTBC XML and text frame verification
+name: News briefing
 on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "check / dry-run / write"
+        type: choice
+        options: [check, dry-run, write]
+        default: dry-run
+      date:
+        description: "브리핑 기준일 (YYYY-MM-DD, 비워두면 자동)"
+        type: string
+        required: false
+  schedule:
+    - cron: "0 23 * * *"
   push:
     branches: [dot/20270102-broadcast-repair]
     paths: [".github/workflows/briefing.yml"]
 permissions:
   contents: read
+concurrency:
+  group: news-briefing
+  cancel-in-progress: false
 jobs:
-  diagnose:
+  briefing:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/dot/20270102-broadcast-repair'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - run: pip install -r requirements.txt
-      - run: python jtbc_diagnostic.py
+      - run: python -m py_compile briefing.py
+      - run: python -m unittest discover -s tests -v
+      - name: Run
+        env:
+          NOTION_TOKEN: ${{ secrets.NOTION_TOKEN }}
+          NOTION_PAGE_ID: ${{ secrets.NOTION_PAGE_ID }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          MODE: dry-run
+          BRIEFING_DATE: '2027-01-01'
+        run: |
+          if [ -n "$BRIEFING_DATE" ]; then
+            python briefing.py --mode "$MODE" --date "$BRIEFING_DATE"
+          else
+            python briefing.py --mode "$MODE"
+          fi
+      - name: Upload news report
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: news-briefing-report
+          path: reports/
+          retention-days: 30
+          if-no-files-found: warn

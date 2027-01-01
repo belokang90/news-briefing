@@ -12,6 +12,7 @@ import time
 import urllib.parse as u
 import urllib.robotparser
 import xml.etree.ElementTree as ET
+import threading
 from zoneinfo import ZoneInfo
 from pathlib import Path
 from cryptography.fernet import Fernet
@@ -173,7 +174,25 @@ def safe_public_url(url):
         "ittimes.com", "donga.com", "chosun.com", "joongang.co.kr",
         "deepmind.google", "blog.google", "news.mbc.co.kr", "lawtimes.co.kr", "inews24.com"))
 
+ROBOTS_CACHE={}
+ROBOTS_LOCK=threading.Lock()
+JTBC_CACHE={}
+JTBC_FETCH_LOCK=threading.Lock()
+JTBC_LAST_FETCH=0.0
+
 def robots_policy(url):
+    if not safe_public_url(url) or u.urlsplit(url).scheme!="https":
+        raise RuntimeError("unapproved source")
+    host=u.urlsplit(url).netloc
+    with ROBOTS_LOCK:
+        old=ROBOTS_CACHE.get(host)
+        if old and time.monotonic()-old[0]<300:
+            return old[1]
+        policy=fetch_robots_policy(url)
+        ROBOTS_CACHE[host]=(time.monotonic(),policy)
+        return policy
+
+def fetch_robots_policy(url):
     if not safe_public_url(url) or u.urlsplit(url).scheme != "https":
         raise RuntimeError("unapproved source")
     p = u.urlsplit(url)
@@ -194,8 +213,15 @@ def robots_policy(url):
 
 def public_get(url):
     for _ in range(4):
-        if not robots_policy(url).can_fetch(UA, url):
+        policy=robots_policy(url)
+        if not policy.can_fetch(UA, url):
             raise RuntimeError("robots restriction")
+        if u.urlsplit(url).hostname=="news.jtbc.co.kr":
+            global JTBC_LAST_FETCH
+            with JTBC_FETCH_LOCK:
+                interval=max(0.4,policy.crawl_delay(UA) or 0)
+                time.sleep(max(0, JTBC_LAST_FETCH+interval-time.monotonic()))
+                JTBC_LAST_FETCH=time.monotonic()
         r = requests.get(url, headers={"User-Agent": UA}, timeout=(8, 20),
                          allow_redirects=False)
         if r.is_redirect:
@@ -206,52 +232,38 @@ def public_get(url):
         return r
     raise RuntimeError("redirect limit")
 
-def rendered_jtbc(url, expand=False):
-    # Only render successfully accessible public pages. Do not bypass robots or access errors.
-    host = u.urlsplit(url).hostname
-    if host != "news.jtbc.co.kr":
-        raise RuntimeError("unapproved source")
-    policy = robots_policy(url)
-    if not policy.can_fetch(UA, url):
-        raise RuntimeError("robots restriction")
-    from playwright.sync_api import sync_playwright
-    with sync_playwright() as pw:
-        browser = pw.chromium.launch(headless=True)
-        try:
-            page = browser.new_page(user_agent=UA, service_workers="block")
-            policies = {host:policy}
-            def route_request(route):
-                target = route.request.url
-                target_host = u.urlsplit(target).hostname or ""
-                if (not (target_host == "jtbc.co.kr" or target_host.endswith(".jtbc.co.kr")) or
-                    u.urlsplit(target).scheme != "https" or
-                    route.request.resource_type in ("image", "media", "font")):
-                    route.abort()
-                    return
-                if target_host not in policies:
-                    try: policies[target_host] = robots_policy(target)
-                    except Exception: policies[target_host] = None
-                if policies[target_host] and policies[target_host].can_fetch(UA, target):
-                    route.continue_()
-                else: route.abort()
-            page.route("**/*", route_request)
-            response = page.goto(url, wait_until="domcontentloaded", timeout=20000)
-            if not response or not response.ok:
-                raise RuntimeError("source HTTP " + str(response.status if response else 503))
-            page.wait_for_timeout(2500)
-            if expand:
-                for _ in range(8):
-                    more = page.get_by_role("button", name=re.compile(r"^더\s*보기$"))
-                    if not more.count() or not more.first.is_visible():
-                        break
-                    before = page.locator("a[href]").count()
-                    more.first.click(timeout=3000)
-                    page.wait_for_timeout(1000)
-                    if page.locator("a[href]").count() <= before:
-                        break
-            return page.content()
-        finally:
-            browser.close()
+def jtbc_flight_body(soup):
+    # React's public HTML embeds length-delimited UTF-8 text frames. Decode as data only;
+    # never evaluate scripts, use only the actual publisher video transcript container.
+    chunks=[]
+    for script in soup.find_all("script"):
+        source=script.string or script.get_text()
+        for match in re.finditer(r"self\.__next_f\.push\((\[.*?\])\)\s*;?",source):
+            try:
+                item=json.loads(match.group(1))
+                if len(item)>1 and item[0]==1 and isinstance(item[1],str):
+                    chunks.append(item[1])
+            except (ValueError,TypeError): pass
+    flight="".join(chunks).encode("utf-8")
+    pos=0
+    while pos<len(flight):
+        match=re.match(rb"([0-9a-f]+):T([0-9a-f]+),",flight[pos:])
+        if not match:
+            newline=flight.find(b"\n",pos)
+            pos=newline+1 if newline>=0 else len(flight)
+            continue
+        length=int(match.group(2),16)
+        start=pos+match.end()
+        pos=start+length
+        if pos>len(flight): break
+        try: fragment=BeautifulSoup(flight[start:pos].decode("utf-8"),"html.parser")
+        except UnicodeDecodeError: continue
+        node=fragment.select_one("div.jtbc_vod[id^=div_ND]")
+        if node:
+            body=node.get_text(" ",strip=True)
+            if len(body)>=80 and ("[앵커]" in body or "[기자]" in body):
+                return body
+    return ""
 
 def korea_clock(raw):
     # Explicitly labelled publisher time, in Korean local time (not modification time).
@@ -288,18 +300,10 @@ def original(candidate, start, end):
         url = normalize(candidate["url"])
         if not url or not safe_public_url(url) or "news.google.com" in url:
             return None, "non-original URL"  # Opaque Google News redirects are not original links.
-        r = public_get(url)
+        r = JTBC_CACHE.pop(candidate_url(url),None) if broadcast_key(url)=="JTBC" else None
+        if r is None: r = public_get(url)
         soup = BeautifulSoup(r.content, "html.parser")
         broadcaster = broadcast_key(url)
-        render_failure = ""
-        if broadcaster == "JTBC":
-            # A successfully served JS shell is not article evidence.
-            text_nodes = soup.select(".article_body,.article-body,.article-content,.article_content,[class*=articleBody],article")
-            if not any(len(n.get_text(" ", strip=True)) >= 80 for n in text_nodes):
-                try:
-                    soup = BeautifulSoup(rendered_jtbc(r.url), "html.parser")
-                except Exception as exc:
-                    render_failure = safe_error(exc)
         def meta(*names):
             for name in names:
                 x = soup.find("meta", attrs={"property": name}) or soup.find("meta", attrs={"name": name})
@@ -326,12 +330,16 @@ def original(candidate, start, end):
             if t and listed and t.replace(second=0,microsecond=0)==listed.replace(second=0,microsecond=0):
                 t=listed
         if not t and broadcaster == "JTBC":
+            listed=stamp(candidate.get("listing_time",""))
+            published_date=meta("published_date")
+            if listed and published_date==listed.date().isoformat() and candidate.get("feed")=="JTBC 날짜별 뉴스 사이트맵":
+                t=listed
             # Require explicit input/published label, never a bare listing date.
-            for node in soup.find_all(string=re.compile(r"입력\s*\d{4}[.\-/]")):
+            for node in ([] if t else soup.find_all(string=re.compile(r"입력\s*\d{4}[.\-/]"))):
                 if node.parent.name not in ("script", "style"):
                     t = korea_clock(str(node))
                     if t: break
-        if not t: return None, "publication timestamp missing" + (" / rendering "+render_failure if render_failure else "")
+        if not t: return None, "publication timestamp missing"
         if not start <= t < end: return None, "outside date window"
         title = article.get("headline") or meta("og:title")
         if not title or not isinstance(title, str): return None, "title missing"
@@ -346,6 +354,8 @@ def original(candidate, start, end):
         if not author: author = meta("author", "article:author")
         body = article.get("articleBody", "")
         if not isinstance(body, str): body = ""
+        if len(body.strip()) < 80 and broadcaster=="JTBC":
+            body=jtbc_flight_body(soup)
         if len(body.strip()) < 80:
             # Prefer article-specific nodes over broad layout containers.
             selectors = (("#cont_newstext", ".detail-body") if broadcaster == "KBS" else
@@ -369,7 +379,7 @@ def original(candidate, start, end):
             if choices:
                 body = max(choices, key=len)
         evidence = (str(desc or "") + "\n" + body[:1800]).strip()
-        if len(body.strip()) < 80 or len(evidence) < 80: return None, "article evidence insufficient" + (" / rendering "+render_failure if render_failure else "")
+        if len(body.strip()) < 80 or len(evidence) < 80: return None, "article evidence insufficient"
         publisher = article.get("publisher", {})
         media = publisher.get("name", "") if isinstance(publisher, dict) else ""
         media = media or meta("og:site_name") or u.urlsplit(real).hostname
@@ -946,32 +956,103 @@ def jtbc_listing_rows(content, base):
             merge_candidate(rows,{"url":link,"title":title,"feed":"JTBC 날짜별 목록"})
     return list(rows.values()),sorted(playlists)
 
+def jtbc_news_rows(content,start,end):
+    root=ET.fromstring(content)
+    rows=[]
+    for entry in root.findall("{*}url"):
+        loc=entry.findtext("{*}loc","")
+        title=entry.findtext(".//{*}title","").strip()
+        if title.startswith("<![CDATA[") and title.endswith("]]>"):
+            title=title[9:-3].strip()
+        t=stamp(entry.findtext(".//{*}publication_date",""))
+        if (t and start<=t<end and marked_title(title) and
+            broadcast_key(loc)=="JTBC" and article_url(loc)):
+            rows.append({"url":candidate_url(loc),"title":title,"feed":"JTBC 날짜별 뉴스 사이트맵","listing_time":t.isoformat()})
+    return rows
+
+def jtbc_probe_headline(url):
+    try:
+        response=public_get(url)
+        soup=BeautifulSoup(response.content,"html.parser")
+        meta=soup.find("meta",property="og:title")
+        title=meta.get("content","") if meta else ""
+        if not title: return None,"제목 미확인"
+        if not marked_title(title): return None,"일반 기사"
+        script=soup.select_one("script#article-structured-data[type='application/ld+json']")
+        t=None
+        if script:
+            try: t=stamp(json.loads(script.string or script.get_text()).get("datePublished"))
+            except (ValueError,TypeError,AttributeError): pass
+        JTBC_CACHE[url]=response
+        row={"url":url,"title":title,"feed":"JTBC 날짜별 뉴스 사이트맵"}
+        if t: row["listing_time"]=t.isoformat()
+        return row,"단독·탐사 후보"
+    except Exception as exc:
+        return None,safe_error(exc)
+
+def jtbc_sitemap_archive(start,end):
+    indices={}; rows={}; states=[]; days=list(dict.fromkeys([start.date(),end.date()]))
+    known=set()
+    try:
+        content=public_get("https://news.jtbc.co.kr/sitemaps/latest-articles").content
+        root=ET.fromstring(content)
+        known={candidate_url(el.findtext("{*}loc","")) for el in root.findall("{*}url")
+               if el.findtext(".//{*}title","") and stamp(el.findtext(".//{*}publication_date",""))}
+        for a in jtbc_news_rows(content,start,end): merge_candidate(rows,a)
+        states.append(f"최신 XML 제목·시각 {len(known)}건")
+    except Exception as exc: states.append("최신 XML "+safe_error(exc))
+    for year in dict.fromkeys(d.year for d in days):
+        try:
+            url=f"https://news.jtbc.co.kr/sitemaps/articles/{year}"
+            root=ET.fromstring(public_get(url).content)
+            for item in root.findall("{*}sitemap"):
+                loc=item.findtext("{*}loc","")
+                match=re.fullmatch(r"https://news\.jtbc\.co\.kr/sitemaps/articles/(\d{4})/(\d{4})",loc)
+                if match: indices["".join(match.groups())]=loc
+        except Exception as exc: states.append(f"{year}: {safe_error(exc)}")
+    checked=0; missing=[]
+    for day in days:
+        loc=indices.get(day.strftime("%Y%m%d"))
+        if not loc:
+            states.append(f"{day}: 날짜 목록 미확인")
+            continue
+        try:
+            content=public_get(loc).content
+            root=ET.fromstring(content)
+            for a in jtbc_news_rows(content,start,end): merge_candidate(rows,a)
+            for item in root.findall("{*}url"):
+                target=candidate_url(item.findtext("{*}loc",""))
+                if target in known or broadcast_key(target)!="JTBC" or not article_url(target): continue
+                # lastmod is a modification time, never used as publication time.
+                # It safely prioritizes likely in-window pages; verify actual publication below.
+                modified=stamp(item.findtext("{*}lastmod",""))
+                if modified and modified < start: continue
+                missing.append(target)
+            checked+=1
+        except Exception as exc: states.append(f"{day}: {safe_error(exc)}")
+    missing=list(dict.fromkeys(missing))
+    # The latest sitemap already covers recent titles. Check only URL-only gaps; finite
+    # request cap, four workers, per-host pacing, no AI calls for non-exclusive titles.
+    probe=missing[:200]; reasons=Counter()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+        for a,reason in ex.map(jtbc_probe_headline,probe):
+            reasons[reason]+=1
+            if not a: continue
+            t=stamp(a.get("listing_time",""))
+            if t and not start<=t<end:
+                JTBC_CACHE.pop(a["url"],None)
+                continue
+            merge_candidate(rows,a)
+    states.append(f"날짜별 XML {checked}/{len(days)}일; 제목 조회 {len(probe)}/{len(missing)}건; 확인 {reasons['일반 기사']+reasons['단독·탐사 후보']}건")
+    for reason,count in sorted(reasons.items()):
+        if reason not in ("일반 기사","단독·탐사 후보"): states.append(f"{reason} {count}")
+    return list(rows.values())," / ".join(states)+" · 전체 편성 미검증"
+
 def jtbc_exclusive_archive(start,end):
-    rows={}; states=[]
-    for d in dict.fromkeys([start.date(),end.date()]):
-        # Official dated sitemap and Newsroom archive; both calendar dates.
-        day_urls=[f"https://news.jtbc.co.kr/sitemap/{d:%Y/%m/%d}",
-                  f"https://news.jtbc.co.kr/program/NG10000002?searchDate={d:%Y%m%d}"]
-        for url in day_urls:
-            try:
-                r=public_get(url)
-                batch,playlists=jtbc_listing_rows(r.content,url)
-                if not batch:
-                    try: batch,playlists=jtbc_listing_rows(rendered_jtbc(r.url,expand=True),url)
-                    except Exception as exc: states.append(safe_error(exc))
-                for a in batch: merge_candidate(rows,a)
-                # ND is an episode playlist, never an original news article.
-                for playlist in playlists[:2]:
-                    try:
-                        pr=public_get(playlist)
-                        items,_=jtbc_listing_rows(pr.content,playlist)
-                        if not items:
-                            items,_=jtbc_listing_rows(rendered_jtbc(pr.url,expand=True),playlist)
-                        for a in items: merge_candidate(rows,a)
-                    except Exception as exc: states.append(safe_error(exc))
-                states.append(f"목록 {len(batch)}")
-            except Exception as exc: states.append(safe_error(exc))
-    return [a for a in rows.values() if marked_title(a["title"])]," / ".join(states)+" · 전체 편성 미검증"
+    rows,status=jtbc_sitemap_archive(start,end)
+    # The official ND playlist is a discovery URL only. A playlist may never be
+    # accepted as an original article or substituted for an NB story.
+    return rows,status
 
 def collect(start,end,report=None):
     feeds=dict(FEEDS)
