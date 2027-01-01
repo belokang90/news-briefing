@@ -11,6 +11,8 @@ import re
 import time
 import urllib.parse as u
 import urllib.robotparser
+import xml.etree.ElementTree as ET
+import threading
 from zoneinfo import ZoneInfo
 from pathlib import Path
 from cryptography.fernet import Fernet
@@ -170,26 +172,56 @@ def safe_public_url(url):
         "openai.com", "google.com", "anthropic.com", "deepseek.com", "alibabacloud.com",
         "microsoft.com", "techcrunch.com", "reuters.com", "etnews.com", "zdnet.co.kr",
         "ittimes.com", "donga.com", "chosun.com", "joongang.co.kr",
-        "deepmind.google", "news.mbc.co.kr", "lawtimes.co.kr", "inews24.com"))
+        "deepmind.google", "blog.google", "news.mbc.co.kr", "lawtimes.co.kr", "inews24.com"))
+
+ROBOTS_CACHE={}
+ROBOTS_LOCK=threading.Lock()
+JTBC_CACHE={}
+JTBC_FETCH_LOCK=threading.Lock()
+JTBC_LAST_FETCH=0.0
+
+def robots_policy(url):
+    if not safe_public_url(url) or u.urlsplit(url).scheme!="https":
+        raise RuntimeError("unapproved source")
+    host=u.urlsplit(url).netloc
+    with ROBOTS_LOCK:
+        old=ROBOTS_CACHE.get(host)
+        if old and time.monotonic()-old[0]<300:
+            return old[1]
+        policy=fetch_robots_policy(url)
+        ROBOTS_CACHE[host]=(time.monotonic(),policy)
+        return policy
+
+def fetch_robots_policy(url):
+    if not safe_public_url(url) or u.urlsplit(url).scheme != "https":
+        raise RuntimeError("unapproved source")
+    p = u.urlsplit(url)
+    try:
+        rr = requests.get("https://" + p.netloc + "/robots.txt",
+                          headers={"User-Agent": UA}, timeout=8, allow_redirects=False)
+        if rr.status_code == 200:
+            rp = urllib.robotparser.RobotFileParser()
+            rp.parse(rr.text.splitlines())
+            return rp
+        if rr.status_code in (404, 410):
+            rp = urllib.robotparser.RobotFileParser()
+            rp.parse(["User-agent: *", "Allow: /"])
+            return rp
+        raise RuntimeError("robots unavailable")
+    except requests.RequestException:
+        raise RuntimeError("robots unavailable") from None
 
 def public_get(url):
     for _ in range(4):
-        if not safe_public_url(url) or u.urlsplit(url).scheme != "https":
-            raise RuntimeError("unapproved source")
-        # Respect robots.txt; inaccessible policy is not a permission grant.
-        p = u.urlsplit(url)
-        robots_url = "https://" + p.netloc + "/robots.txt"
-        try:
-            rr = requests.get(robots_url, headers={"User-Agent": UA}, timeout=8, allow_redirects=False)
-            if rr.status_code == 200:
-                rp = urllib.robotparser.RobotFileParser()
-                rp.parse(rr.text.splitlines())
-                if not rp.can_fetch(UA, url):
-                    raise RuntimeError("robots restriction")
-            elif rr.status_code not in (404, 410):
-                raise RuntimeError("robots unavailable")
-        except requests.RequestException:
-            raise RuntimeError("robots unavailable") from None
+        policy=robots_policy(url)
+        if not policy.can_fetch(UA, url):
+            raise RuntimeError("robots restriction")
+        if u.urlsplit(url).hostname=="news.jtbc.co.kr":
+            global JTBC_LAST_FETCH
+            with JTBC_FETCH_LOCK:
+                interval=max(0.4,policy.crawl_delay(UA) or 0)
+                time.sleep(max(0, JTBC_LAST_FETCH+interval-time.monotonic()))
+                JTBC_LAST_FETCH=time.monotonic()
         r = requests.get(url, headers={"User-Agent": UA}, timeout=(8, 20),
                          allow_redirects=False)
         if r.is_redirect:
@@ -199,6 +231,48 @@ def public_get(url):
         if len(r.content) > 5_000_000: raise RuntimeError("source too large")
         return r
     raise RuntimeError("redirect limit")
+
+def jtbc_flight_body(soup):
+    # React's public HTML embeds length-delimited UTF-8 text frames. Decode as data only;
+    # never evaluate scripts, use only the actual publisher video transcript container.
+    chunks=[]
+    for script in soup.find_all("script"):
+        source=script.string or script.get_text()
+        for match in re.finditer(r"self\.__next_f\.push\((\[.*?\])\)\s*;?",source):
+            try:
+                item=json.loads(match.group(1))
+                if len(item)>1 and item[0]==1 and isinstance(item[1],str):
+                    chunks.append(item[1])
+            except (ValueError,TypeError): pass
+    flight="".join(chunks).encode("utf-8")
+    pos=0
+    while pos<len(flight):
+        match=re.match(rb"([0-9a-f]+):T([0-9a-f]+),",flight[pos:])
+        if not match:
+            newline=flight.find(b"\n",pos)
+            pos=newline+1 if newline>=0 else len(flight)
+            continue
+        length=int(match.group(2),16)
+        start=pos+match.end()
+        pos=start+length
+        if pos>len(flight): break
+        try: fragment=BeautifulSoup(flight[start:pos].decode("utf-8"),"html.parser")
+        except UnicodeDecodeError: continue
+        node=fragment.select_one("div.jtbc_vod[id^=div_ND]")
+        if node:
+            body=node.get_text(" ",strip=True)
+            if len(body)>=80 and ("[앵커]" in body or "[기자]" in body):
+                return body
+    return ""
+
+def korea_clock(raw):
+    # Explicitly labelled publisher time, in Korean local time (not modification time).
+    m = re.search(r"(\d{4})[.\-/](\d{1,2})[.\-/](\d{1,2})\s*\(?(\d{1,2}):(\d{2})(?::(\d{2}))?", raw or "")
+    if not m: return None
+    try:
+        return dt.datetime(*[int(x or 0) for x in m.groups()], tzinfo=KST)
+    except ValueError:
+        return None
 
 def read_feed(label, url, start, end):
     try:
@@ -226,8 +300,10 @@ def original(candidate, start, end):
         url = normalize(candidate["url"])
         if not url or not safe_public_url(url) or "news.google.com" in url:
             return None, "non-original URL"  # Opaque Google News redirects are not original links.
-        r = public_get(url)
+        r = JTBC_CACHE.pop(candidate_url(url),None) if broadcast_key(url)=="JTBC" else None
+        if r is None: r = public_get(url)
         soup = BeautifulSoup(r.content, "html.parser")
+        broadcaster = broadcast_key(url)
         def meta(*names):
             for name in names:
                 x = soup.find("meta", attrs={"property": name}) or soup.find("meta", attrs={"name": name})
@@ -247,6 +323,22 @@ def original(candidate, start, end):
                        ("NewsArticle","Article","ReportageNewsArticle")) and x.get("datePublished")), {})
         raw = article.get("datePublished") or meta("article:published_time", "datePublished", "pubdate")
         t = stamp(raw)
+        if not t and broadcaster == "KBS":
+            node = soup.select_one(".input-date")
+            t = korea_clock(node.get_text(" ", strip=True)) if node else None
+            listed=stamp(candidate.get("listing_time",""))
+            if t and listed and t.replace(second=0,microsecond=0)==listed.replace(second=0,microsecond=0):
+                t=listed
+        if not t and broadcaster == "JTBC":
+            listed=stamp(candidate.get("listing_time",""))
+            published_date=meta("published_date")
+            if listed and published_date==listed.date().isoformat() and candidate.get("feed")=="JTBC 날짜별 뉴스 사이트맵":
+                t=listed
+            # Require explicit input/published label, never a bare listing date.
+            for node in ([] if t else soup.find_all(string=re.compile(r"입력\s*\d{4}[.\-/]"))):
+                if node.parent.name not in ("script", "style"):
+                    t = korea_clock(str(node))
+                    if t: break
         if not t: return None, "publication timestamp missing"
         if not start <= t < end: return None, "outside date window"
         title = article.get("headline") or meta("og:title")
@@ -262,9 +354,13 @@ def original(candidate, start, end):
         if not author: author = meta("author", "article:author")
         body = article.get("articleBody", "")
         if not isinstance(body, str): body = ""
+        if len(body.strip()) < 80 and broadcaster=="JTBC":
+            body=jtbc_flight_body(soup)
         if len(body.strip()) < 80:
             # Prefer article-specific nodes over broad layout containers.
-            selectors = (".story-news.article", ".story-news", "#articleBody", "#articleBodyContents",
+            selectors = (("#cont_newstext", ".detail-body") if broadcaster == "KBS" else
+                         (".article_body", ".article-body", ".article-content", ".article_content",
+                          "[class*=articleBody]", "[class*=article_body]", "[class*=articleContent]") if broadcaster == "JTBC" else ()) + (".story-news.article", ".story-news", "#articleBody", "#articleBodyContents",
                          "#article_body", "#articleText", ".article-body", ".article_body",
                          ".article_txt", "#article-view-content-div", ".article_view",
                          ".article-content", ".article-contents", "[itemprop=articleBody]", "article")
@@ -273,6 +369,9 @@ def original(candidate, start, end):
                 for node in soup.select(selector):
                     paragraphs = node.find_all("p")
                     candidate_body = " ".join(x.get_text(" ", strip=True) for x in paragraphs) if paragraphs else ""
+                    if broadcaster in ("KBS", "JTBC") and selector != "article" and len(candidate_body) < 80:
+                        # Broadcast transcripts often use line breaks rather than paragraphs.
+                        candidate_body = node.get_text(" ", strip=True)
                     if len(candidate_body) >= 80:
                         choices.append(candidate_body)
                 if choices:
@@ -625,7 +724,7 @@ def article_url(url):
     if host.endswith("imbc.com"):
         return bool(re.search(r"/article/\d+",path))
     if host.endswith("jtbc.co.kr"):
-        return bool(re.search(r"/(?:article|video)/(?:NB)?\d+",path) or query.get("news_id"))
+        return bool(re.fullmatch(r"/(?:article|video)/(?:NB)?\d+/?",path) or query.get("news_id"))
     if host.endswith("yna.co.kr"):
         return bool(re.search(r"/(?:view|article)/AKR\d+",path))
     if host.endswith("newsis.com"):
@@ -644,8 +743,47 @@ def broadcast_key(url):
             return name
     return ""
 
+def candidate_url(url):
+    url = normalize(url)
+    if not url: return ""
+    p = u.urlsplit(url)
+    q = u.parse_qs(p.query)
+    if broadcast_key(url) == "SBS" and re.fullmatch(r"N\d{7,}", q.get("news_id", [""])[0]):
+        return "https://news.sbs.co.kr/news/endPage.do?news_id=" + q["news_id"][0]
+    if broadcast_key(url) == "KBS" and q.get("ncd", [""])[0].isdigit():
+        return "https://news.kbs.co.kr/news/view.do?ncd=" + q["ncd"][0]
+    m = re.fullmatch(r"/(?:article|video)/(NB\d+)/?", p.path)
+    if broadcast_key(url) == "JTBC" and m:
+        return "https://news.jtbc.co.kr/article/" + m[1]
+    return url
+
+def marked_title(title):
+    return bool(re.search(r"\[단독\]|\(단독\)|^단독(?=\s|[:：])|\[다시\s*간다\]|\[다시간다\]|\[탐사[^\]]*\]", html.unescape(title or "").strip()))
+
+def merge_candidate(candidates, a):
+    try: url = candidate_url(a.get("url",""))
+    except ValueError: return
+    if not url: return
+    a = {**a, "url":url}
+    a["title"] = html.unescape(a.get("title","")).strip()
+    old = candidates.get(url)
+    if not old:
+        candidates[url] = a
+        return
+    # Preserve strongest headline and exact publisher-list timestamp independently.
+    title = old.get("title","")
+    if (marked_title(a["title"]), len(a["title"]) >= 8, bool(a.get("listing_time"))) > (marked_title(title), len(title) >= 8, bool(old.get("listing_time"))):
+        old["title"] = a["title"]
+    if a.get("listing_time"):
+        old["listing_time"] = a["listing_time"]
+        old["feed"] = a.get("feed",old.get("feed",""))
+    if not old.get("rss_time") and a.get("rss_time"):
+        old["rss_time"] = a["rss_time"]
+    if a.get("feed") == "retry":
+        old["retry"] = True
+
 def broadcast_exclusive_candidate(a):
-    return bool(broadcast_key(a["url"]) and re.search(r"\[단독\]|\(단독\)|^단독|\[다시\s*간다\]|\[다시간다\]|\[탐사[^\]]*\]", html.unescape(a.get("title","")).strip()))
+    return bool(broadcast_key(a["url"]) and marked_title(a.get("title","")))
 
 def candidate_groups(a):
     title = html.unescape(a.get("title","")).strip()
@@ -659,7 +797,7 @@ def candidate_groups(a):
         matches.append(KIM)
     if feed in ("OpenAI","Google DeepMind","Anthropic","Google AI") and CATEGORIES[2] not in matches:
         matches.append(CATEGORIES[2])
-    if feed == "retry" and not matches:
+    if (feed == "retry" or a.get("retry")) and not matches:
         matches = [CATEGORIES[1]]
     return matches
 def candidate_score(a, category):
@@ -687,7 +825,7 @@ def shortlist_candidates(direct):
     # Independently reserve original checks for each broadcaster’s marked reporting.
     for broadcaster in ("MBC", "KBS", "SBS", "JTBC"):
         rows = [a for a in direct if article_url(a["url"]) and broadcast_exclusive_candidate(a) and broadcast_key(a["url"]) == broadcaster]
-        rows.sort(key=lambda a:(not bool(a.get("rss_time")), -candidate_score(a,CATEGORIES[-1]), a.get("rss_time",""), a["url"]))
+        rows.sort(key=lambda a:(not bool(a.get("listing_time")), not bool(a.get("rss_time")), -candidate_score(a,CATEGORIES[-1]), a.get("listing_time",a.get("rss_time","")), a["url"]))
         for a in rows[:8]:
             if a["url"] not in used:
                 queue.append(a)
@@ -724,6 +862,7 @@ def choose_core(eligible):
     # Final selection across ALL verified candidates, before any Notion writes.
     counts=Counter()
     seen_events=set()
+    seen_titles=set()
     chosen=[]
     ranked=sorted(eligible,key=lambda item:(-item[1].get("priority",3),
                   -candidate_score(item[0],item[2]),item[0]["time"],item[0]["url"]))
@@ -734,14 +873,186 @@ def choose_core(eligible):
         if any(counts[c]>=MAX_PER_SECTION for c in sections):
             continue
         key=event_key(a,b)
+        title_key=re.sub(r"[\W_]+","",re.sub(r"^\s*\[단독\]","",a["title"])).lower()
+        if title_key in seen_titles and not (b["river"] or b["kim"]):
+            continue
         # Same development repeated by multiple outlets is one story.
         if key and (cat,key) in seen_events and not (b["river"] or b["kim"]):
             continue
         chosen.append((a,b,cat))
         counts.update(sections)
+        seen_titles.add(title_key)
         if key:
             seen_events.add((cat,key))
     return sorted(chosen,key=lambda item:item[0]["time"])
+
+def sbs_exclusive_rows(content, url):
+    soup = BeautifulSoup(content,"html.parser")
+    rows=[]
+    for a in soup.select("a.news[href]"):
+        link=candidate_url(u.urljoin(url,a["href"]))
+        if not article_url(link) or broadcast_key(link)!="SBS": continue
+        title=a.get("title") or (a.select_one(".sub").get_text(" ",strip=True) if a.select_one(".sub") else "")
+        node=a.select_one(".date")
+        t=korea_clock(node.get_text(" ",strip=True)) if node else None
+        if title and t:
+            rows.append({"url":link,"title":title,"feed":"SBS 단독 목록","listing_time":t.isoformat()})
+    return rows
+
+def sbs_exclusive_archive(start,end):
+    base="https://news.sbs.co.kr/news/newsPlusList.do?themeId=10000000034"
+    result=[]; seen=set()
+    for page in range(6):
+        url=base if page==0 else base+"&pageIdx="+str(page)
+        rows=sbs_exclusive_rows(public_get(url).content,url)
+        if not rows: return result,"목록 기사 추출 불가·범위 미검증"
+        fresh=[a for a in rows if a["url"] not in seen]
+        if not fresh: return result,"페이지 반복·범위 미검증"
+        seen.update(a["url"] for a in fresh)
+        result.extend(a for a in fresh if start<=dt.datetime.fromisoformat(a["listing_time"])<end)
+        if min(dt.datetime.fromisoformat(a["listing_time"]) for a in fresh)<start:
+            return result,"단독 목록 날짜 범위 조회 (전체 기사 여부 미검증)"
+    return result,"단독 목록 6페이지 한도·범위 미검증"
+
+def kbs_news_rows(content,start,end):
+    root=ET.fromstring(content)
+    result=[]
+    for entry in root.findall("{*}url"):
+        loc=entry.findtext("{*}loc","")
+        title=entry.findtext(".//{*}title","")
+        t=stamp(entry.findtext(".//{*}publication_date",""))
+        if t and start<=t<end and marked_title(title) and broadcast_key(loc)=="KBS" and article_url(loc):
+            result.append({"url":candidate_url(loc),"title":title,"feed":"KBS 날짜별 뉴스 사이트맵","listing_time":t.isoformat()})
+    return result
+
+def kbs_exclusive_archive(start,end):
+    index=ET.fromstring(public_get("https://news.kbs.co.kr/sitemap/dailyNewsList.xml").content)
+    found={}
+    for entry in index.findall("{*}sitemap"):
+        url=entry.findtext("{*}loc","")
+        m=re.fullmatch(r"https://news\.kbs\.co\.kr/sitemap/dailyNewsList/(\d{8})\.xml",url)
+        if m: found[m[1]]=url
+    rows=[]; checked=0
+    for d in dict.fromkeys([start.strftime("%Y%m%d"),end.strftime("%Y%m%d")]):
+        if d in found:
+            rows.extend(kbs_news_rows(public_get(found[d]).content,start,end))
+            checked+=1
+    return rows,f"날짜별 사이트맵 {checked}/2일 조회·전체 편성 미검증"
+
+def jtbc_listing_rows(content, base):
+    soup=BeautifulSoup(content,"html.parser")
+    rows={}; playlists=set()
+    for a in soup.find_all("a",href=True):
+        link=normalize(u.urljoin(base,a["href"]))
+        path=u.urlsplit(link).path
+        if u.urlsplit(link).hostname!="news.jtbc.co.kr": continue
+        if re.fullmatch(r"/video/ND\d+/?",path):
+            playlists.add(link); continue
+        title=a.get("title") or a.get_text(" ",strip=True)
+        if not title:
+            img=a.find("img",alt=True)
+            if img: title=img["alt"]
+        if article_url(link):
+            merge_candidate(rows,{"url":link,"title":title,"feed":"JTBC 날짜별 목록"})
+    return list(rows.values()),sorted(playlists)
+
+def jtbc_news_rows(content,start,end):
+    root=ET.fromstring(content)
+    rows=[]
+    for entry in root.findall("{*}url"):
+        loc=entry.findtext("{*}loc","")
+        title=entry.findtext(".//{*}title","").strip()
+        if title.startswith("<![CDATA[") and title.endswith("]]>"):
+            title=title[9:-3].strip()
+        t=stamp(entry.findtext(".//{*}publication_date",""))
+        if (t and start<=t<end and marked_title(title) and
+            broadcast_key(loc)=="JTBC" and article_url(loc)):
+            rows.append({"url":candidate_url(loc),"title":title,"feed":"JTBC 날짜별 뉴스 사이트맵","listing_time":t.isoformat()})
+    return rows
+
+def jtbc_probe_headline(url):
+    try:
+        response=public_get(url)
+        soup=BeautifulSoup(response.content,"html.parser")
+        meta=soup.find("meta",property="og:title")
+        title=meta.get("content","") if meta else ""
+        if not title: return None,"제목 미확인"
+        if not marked_title(title): return None,"일반 기사"
+        script=soup.select_one("script#article-structured-data[type='application/ld+json']")
+        t=None
+        if script:
+            try: t=stamp(json.loads(script.string or script.get_text()).get("datePublished"))
+            except (ValueError,TypeError,AttributeError): pass
+        JTBC_CACHE[url]=response
+        row={"url":url,"title":title,"feed":"JTBC 날짜별 뉴스 사이트맵"}
+        if t: row["listing_time"]=t.isoformat()
+        return row,"단독·탐사 후보"
+    except Exception as exc:
+        return None,safe_error(exc)
+
+def jtbc_sitemap_archive(start,end):
+    indices={}; rows={}; states=[]; days=list(dict.fromkeys([start.date(),end.date()]))
+    known=set()
+    try:
+        content=public_get("https://news.jtbc.co.kr/sitemaps/latest-articles").content
+        root=ET.fromstring(content)
+        known={candidate_url(el.findtext("{*}loc","")) for el in root.findall("{*}url")
+               if el.findtext(".//{*}title","") and stamp(el.findtext(".//{*}publication_date",""))}
+        for a in jtbc_news_rows(content,start,end): merge_candidate(rows,a)
+        states.append(f"최신 XML 제목·시각 {len(known)}건")
+    except Exception as exc: states.append("최신 XML "+safe_error(exc))
+    for year in dict.fromkeys(d.year for d in days):
+        try:
+            url=f"https://news.jtbc.co.kr/sitemaps/articles/{year}"
+            root=ET.fromstring(public_get(url).content)
+            for item in root.findall("{*}sitemap"):
+                loc=item.findtext("{*}loc","")
+                match=re.fullmatch(r"https://news\.jtbc\.co\.kr/sitemaps/articles/(\d{4})/(\d{4})",loc)
+                if match: indices["".join(match.groups())]=loc
+        except Exception as exc: states.append(f"{year}: {safe_error(exc)}")
+    checked=0; missing=[]
+    for day in days:
+        loc=indices.get(day.strftime("%Y%m%d"))
+        if not loc:
+            states.append(f"{day}: 날짜 목록 미확인")
+            continue
+        try:
+            content=public_get(loc).content
+            root=ET.fromstring(content)
+            for a in jtbc_news_rows(content,start,end): merge_candidate(rows,a)
+            for item in root.findall("{*}url"):
+                target=candidate_url(item.findtext("{*}loc",""))
+                if target in known or broadcast_key(target)!="JTBC" or not article_url(target): continue
+                # lastmod is a modification time, never used as publication time.
+                # It safely prioritizes likely in-window pages; verify actual publication below.
+                modified=stamp(item.findtext("{*}lastmod",""))
+                if modified and modified < start: continue
+                missing.append(target)
+            checked+=1
+        except Exception as exc: states.append(f"{day}: {safe_error(exc)}")
+    missing=list(dict.fromkeys(missing))
+    # The latest sitemap already covers recent titles. Check only URL-only gaps; finite
+    # request cap, four workers, per-host pacing, no AI calls for non-exclusive titles.
+    probe=missing[:200]; reasons=Counter()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+        for a,reason in ex.map(jtbc_probe_headline,probe):
+            reasons[reason]+=1
+            if not a: continue
+            t=stamp(a.get("listing_time",""))
+            if t and not start<=t<end:
+                JTBC_CACHE.pop(a["url"],None)
+                continue
+            merge_candidate(rows,a)
+    states.append(f"날짜별 XML {checked}/{len(days)}일; 제목 조회 {len(probe)}/{len(missing)}건; 확인 {reasons['일반 기사']+reasons['단독·탐사 후보']}건")
+    for reason,count in sorted(reasons.items()):
+        if reason not in ("일반 기사","단독·탐사 후보"): states.append(f"{reason} {count}")
+    return list(rows.values())," / ".join(states)+" · 전체 편성 미검증"
+
+def jtbc_exclusive_archive(start,end):
+    rows,status=jtbc_sitemap_archive(start,end)
+    # The official ND playlist is a discovery URL only. A playlist may never be
+    # accepted as an original article or substituted for an NB story.
+    return rows,status
 
 def collect(start,end,report=None):
     feeds=dict(FEEDS)
@@ -749,14 +1060,15 @@ def collect(start,end,report=None):
         feeds["search-"+str(i)]="https://news.google.com/rss/search?"+u.urlencode(
             {"q":q+" after:"+start.date().isoformat()+" before:"+(end.date()+dt.timedelta(days=1)).isoformat(),
              "hl":"ko","gl":"KR","ceid":"KR:ko"})
-    candidates={a["url"]:a for a in load_checkpoint(end)}
+    candidates={}
+    for a in load_checkpoint(end): merge_candidate(candidates,a)
     failed=0
     with concurrent.futures.ThreadPoolExecutor(max_workers=5) as ex:
         for label,rows,ok in ex.map(lambda x: read_feed(*x,start,end),feeds.items()):
             failed += not ok
             if report is not None:
                 report["sources"].append({"source": label, "status": "RSS 조회" if ok else "RSS 접근 실패", "candidates": len(rows)})
-            for a in rows: candidates.setdefault(a["url"],a)
+            for a in rows: merge_candidate(candidates,a)
     # Direct independent broadcast list attempts. Never mark list complete just because HTTP succeeds.
     d=start.strftime("%Y%m%d")
     lists={
@@ -770,15 +1082,30 @@ def collect(start,end,report=None):
       "Anthropic":"https://www.anthropic.com/news",
       "Google AI":"https://blog.google/technology/ai/"}
     list_failures = 0
+    for name,fetch in (("SBS 단독 목록",sbs_exclusive_archive),
+                       ("KBS 날짜별 사이트맵",kbs_exclusive_archive),
+                       ("JTBC 날짜별 목록·플레이리스트",jtbc_exclusive_archive)):
+        try:
+            rows,status=fetch(start,end)
+            for a in rows: merge_candidate(candidates,a)
+            print("source",name,":",status,flush=True)
+            if report is not None: report["sources"].append({"source":name,"status":status,"candidates":len(rows)})
+        except Exception as exc:
+            list_failures+=1
+            if report is not None: report["sources"].append({"source":name,"status":safe_error(exc),"candidates":None})
+            print("source",name,":",safe_error(exc),flush=True)
     for name,url in lists.items():
         try:
             soup=BeautifulSoup(public_get(url).content,"html.parser")
+            urls=set()
             for x in soup.find_all("a",href=True):
                 link=normalize(u.urljoin(url,x["href"]))
                 if article_url(link):
-                    candidates.setdefault(link,{"url":link,"title":x.get_text(" ",strip=True),"feed":name})
+                    title=x.get("title") or x.get_text(" ",strip=True)
+                    merge_candidate(candidates,{"url":link,"title":title,"feed":name})
+                    urls.add(candidate_url(link))
             print("source "+name+": list attempted; coverage unverified",flush=True)
-            if report is not None: report["sources"].append({"source":name,"status":"목록 조회·전체 편성 미검증","candidates":None})
+            if report is not None: report["sources"].append({"source":name,"status":"목록 조회·전체 편성 미검증","candidates":len(urls)})
         except Exception as exc:
             print("source", name, ":", safe_error(exc), flush=True)
             list_failures += 1
@@ -988,6 +1315,8 @@ def run_briefing(args, start, end, report):
                 failed_article(a, "AI 분류 실패 또는 호출 제한")
         for a,b in rows:
             cat=b["category"]
+            if cat==CATEGORIES[2] and re.search(r"대통령|정부|국회|장관",a["title"]) and re.search(r"정책|예산|법안|전략|논의",a["title"]) and not re.search(r"모델.*(?:공개|출시)|성능.*(?:개선|향상)",a["title"]):
+                cat=CATEGORIES[0]
             if cat=="제외" and not b["river"] and not b["kim"]:
                 checkpoint(a)
                 outstanding.pop(a["url"], None)
@@ -1016,11 +1345,18 @@ def run_briefing(args, start, end, report):
     core=choose_core(eligible)
     selected=len(core)
     selected_urls = {a["url"] for a, _, _ in core}
+    eligible_urls = {a["url"]:b for a,b,_ in eligible}
     for item in report.get("broadcast_audit", []):
         if item.get("canonical_url") in selected_urls:
             item["reason"] = "최종 선정"
         elif item["reason"] == "원문 검증 완료":
-            item["reason"] = "원문 확인·최종 미선정 (분류/중복/우선순위 점검 필요)"
+            url=item.get("canonical_url")
+            if url in outstanding:
+                item["reason"]=outstanding[url]["reason"]
+            elif url in eligible_urls:
+                item["reason"]="우선순위 부족" if eligible_urls[url].get("priority",3)<3 else "중복 또는 분야별 최대 선정 건수"
+            else:
+                item["reason"]="AI 분류 제외"
     report["metrics"]["우선순위·중복으로 제외"]=len(eligible)-selected
     for a,b,cat in eligible:
         if not any(x[0]["url"]==a["url"] for x in core):
