@@ -98,7 +98,7 @@ class BriefingTests(unittest.TestCase):
     def test_choose_core_caps_and_prioritizes(self):
         items=[]
         for i in range(6):
-            a={"url":f"https://www.yna.co.kr/view/AKR{i}","title":"정부 정책 발표",
+            a={"url":f"https://www.yna.co.kr/view/AKR{i}","title":f"정부 정책 발표 {i}",
                "time":f"2026-12-12T06:0{i}:00+09:00","exclusive":False}
             row={**self.row(),"priority":i%5+1,"event":f"구체적 정책 발표 {i}"}
             items.append((a,row,b.CATEGORIES[0]))
@@ -110,10 +110,57 @@ class BriefingTests(unittest.TestCase):
     def test_core_cross_reference_cap(self):
         items=[]
         for i in range(4):
-            a={"url":f"https://www.yna.co.kr/view/AKR{i}","title":"단독 정부 정책 발표",
+            a={"url":f"https://www.yna.co.kr/view/AKR{i}","title":f"단독 정부 정책 발표 {i}",
                "time":f"2026-12-12T06:0{i}:00+09:00","exclusive":True}
             items.append((a,{**self.row(),"priority":4},b.CATEGORIES[i]))
         self.assertEqual(len(b.choose_core(items)),3)
 
+    def test_broadcast_merge_prefers_marked_title(self):
+        rows={}
+        b.merge_candidate(rows,{"url":"https://news.sbs.co.kr/news/endPage.do?news_id=N1008918233&cooper=abc","title":"","feed":"SBS"})
+        b.merge_candidate(rows,{"url":"https://news.sbs.co.kr/amp/news.amp?news_id=N1008918233","title":"[단독] 미술 사건","feed":"SBS 단독 목록","listing_time":"2026-12-31T13:31:00+09:00"})
+        self.assertEqual(len(rows),1)
+        a=next(iter(rows.values()))
+        self.assertTrue(b.broadcast_exclusive_candidate(a))
+        self.assertEqual(a["listing_time"],"2026-12-31T13:31:00+09:00")
+        self.assertEqual(b.shortlist_candidates(list(rows.values())),[a])
+
+    def test_jtbc_playlist_discovery_not_article(self):
+        rows,playlists=b.jtbc_listing_rows('<a href="/video/ND10787598">뉴스룸 다시보기</a><a href="/video/NB12335739">[단독] 추가의견서</a><a href="/article/NB12335739">기사보기</a>',"https://news.jtbc.co.kr/")
+        self.assertEqual(playlists,["https://news.jtbc.co.kr/video/ND10787598"])
+        self.assertFalse(b.article_url(playlists[0]))
+        self.assertEqual(len(rows),1)
+        self.assertEqual(rows[0]["url"],"https://news.jtbc.co.kr/article/NB12335739")
+        self.assertTrue(b.broadcast_exclusive_candidate(rows[0]))
+
+    def test_kbs_sitemap_exact_window(self):
+        start,end=b.window("2027-01-01")
+        xml='<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:n="http://www.google.com/schemas/sitemap-news/0.9">'
+        for i,title,date in [(1,"[단독] 사건","2026-12-31T13:00:00+09:00"),(2,"[단독] 늦은 기사","2027-01-01T09:00:00+09:00"),(3,"단독주택 화재","2026-12-31T14:00:00+09:00")]:
+            xml+=f'<url><loc>https://news.kbs.co.kr/news/view.do?ncd={i}</loc><n:news><n:publication_date>{date}</n:publication_date><n:title>{title}</n:title></n:news></url>'
+        rows=b.kbs_news_rows((xml+"</urlset>").encode(),start,end)
+        self.assertEqual(len(rows),1)
+        self.assertTrue(rows[0]["url"].endswith("ncd=1"))
+
+    def test_sbs_archive_extracts_headline_not_teaser(self):
+        rows=b.sbs_exclusive_rows('<a class="news" title="[단독] 미술품 사건" href="/news/endPage.do?news_id=N1008918233"><strong class="sub">[단독] 미술품 사건</strong><span class="read">설명</span><span class="date">2026.12.31 13:31</span></a>',"https://news.sbs.co.kr/news/newsPlusList.do?themeId=10000000034")
+        self.assertEqual(rows[0]["title"],"[단독] 미술품 사건")
+        self.assertEqual(rows[0]["listing_time"],"2026-12-31T13:31:00+09:00")
+
+    def test_kbs_transcript_without_paragraphs(self):
+        response=Mock()
+        response.url="https://news.kbs.co.kr/news/pc/view/view.do?ncd=8752852"
+        response.content=('<html><meta property="og:title" content="[단독] 경찰 징계"><meta property="og:site_name" content="KBS 뉴스"><em class="input-date">입력 2026.12.31 (10:16)</em><div id="cont_newstext">[앵커]<br>'+("확인된 보도 내용입니다. "*15)+'</div></html>').encode()
+        with patch.object(b,"public_get",return_value=response):
+            a,reason=b.original({"url":response.url},*b.window("2027-01-01"))
+        self.assertEqual(reason,"verified")
+        self.assertEqual(a["time"],"2026-12-31T10:16:00+09:00")
+
+    def test_exact_headline_duplicate(self):
+        a={"url":"https://news.kbs.co.kr/news/view.do?ncd=8752852","title":"[단독] 제주 실종 신고 허위 종결","time":"2026-12-31T10:16:00+09:00","exclusive":True}
+        b2={**a,"url":"https://news.kbs.co.kr/news/view.do?ncd=8752674"}
+        self.assertEqual(len(b.choose_core([(a,{**self.row(),"priority":4},b.CATEGORIES[-1]),(b2,{**self.row(),"priority":4},b.CATEGORIES[-1])])),1)
+
 if __name__ == "__main__":
     unittest.main()
+
