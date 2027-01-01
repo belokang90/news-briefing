@@ -1,26 +1,23 @@
 import briefing as b
+import xml.etree.ElementTree as E
 from bs4 import BeautifulSoup
-from urllib.parse import urlsplit,urljoin
-import requests,re
-from collections import Counter
-host="news.jtbc.co.kr"
-r=requests.get("https://"+host+"/robots.txt",headers={"User-Agent":b.UA},timeout=8)
-print("robots status",r.status_code)
-print("robots sitemap declarations",[x for x in r.text.splitlines() if x.lower().startswith("sitemap:")])
-for url in ["https://news.jtbc.co.kr/sitemap/2026/12/31","https://news.jtbc.co.kr/program/NG10000002?searchDate=20261231","https://news.jtbc.co.kr/video/ND10787598","https://news.jtbc.co.kr/article/NB12335739","https://news.jtbc.co.kr/article/NB12335736"]:
+from concurrent.futures import ThreadPoolExecutor
+urls=["https://news.jtbc.co.kr/sitemaps/latest-articles","https://news.jtbc.co.kr/sitemaps/articles/2026","https://news.jtbc.co.kr/sitemaps/articles/2027"]
+def check(url):
  try:
   r=b.public_get(url)
-  s=BeautifulSoup(r.content,"html.parser")
-  print("page",url,"bytes",len(r.content),"anchor count",len(s.select("a[href]")),"text len",len(s.get_text(" ",strip=True)))
-  print("script hosts",Counter(urlsplit(urljoin(url,x["src"])).hostname for x in s.select("script[src]")))
-  print("meta keys",[x.get("property") or x.get("name") for x in s.select("meta[property],meta[name]")])
-  print("structured scripts",[(x.get("id"),x.get("type"),len(x.get_text())) for x in s.select("script[id],script[type='application/ld+json']")])
-  print("public direct IDs", sorted(set(re.findall(r"NB[0-9]{7,}|ND[0-9]{7,}",r.text)))[:40])
-  rendered=b.rendered_jtbc(r.url,expand='article/' not in url)
-  s=BeautifulSoup(rendered,"html.parser")
-  print("rendered",len(rendered),"anchor",len(s.select("a[href]")),"text len",len(s.get_text(" ",strip=True)),"IDs",sorted(set(re.findall(r"NB[0-9]{7,}|ND[0-9]{7,}",rendered)))[:40])
-  rows,pl=b.jtbc_listing_rows(rendered,url)
-  print("list detected",len(rows),len(pl))
-  if 'article/' in url:
-   print("verified original",b.original({"url":url},*b.window("2027-01-01"))[1])
- except Exception as e: print("error",b.safe_error(e))
+  root=E.fromstring(r.content)
+  print("SITEMAP",url,len(r.content),root.tag,len(root),E.tostring(root[0],encoding="unicode")[:1000] if len(root) else "")
+  for entry in root:
+   loc=entry.findtext("{*}loc","")
+   title=entry.findtext(".//{*}title","")
+   time=entry.findtext(".//{*}publication_date","")
+   if "NB12335739" in loc or "NB12335736" in loc or "2026-12-31" in time and "[단독]" in title:
+    print("MATCH",loc,title,time)
+ except Exception as e: print("SITEMAP FAIL",url,b.safe_error(e))
+with ThreadPoolExecutor(max_workers=3) as ex: list(ex.map(check,urls))
+for url in ["https://news.jtbc.co.kr/article/NB12335739","https://news.jtbc.co.kr/article/NB12335736"]:
+ try:
+  r=b.public_get(url);s=BeautifulSoup(r.content,"html.parser")
+  print("ARTICLE",url,"published_date",[(x.get("content")) for x in s.find_all("meta",attrs={"name":"published_date"})], "description chars",[(len(x.get("content",""))) for x in s.find_all("meta",attrs={"property":"og:description"})],"article body fields",r.text.count("articleBody"),"anchor markers",r.text.count("[앵커]"),"reporter markers",r.text.count("[기자]"))
+ except Exception as e: print("ARTICLE FAIL",url,b.safe_error(e))
