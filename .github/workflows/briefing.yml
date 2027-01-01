@@ -1,4 +1,4 @@
-name: JTBC official sitemap diagnostic
+name: JTBC dated-source and article structure diagnostic
 on:
   push:
     branches: [dot/20270102-broadcast-repair]
