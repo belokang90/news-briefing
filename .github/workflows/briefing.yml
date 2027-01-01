@@ -1,4 +1,4 @@
-name: JTBC dated-source and article structure diagnostic
+name: JTBC XML and text frame verification
 on:
   push:
     branches: [dot/20270102-broadcast-repair]
